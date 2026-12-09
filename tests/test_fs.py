@@ -1,0 +1,281 @@
+"""Milestone 2: ein Host (und zwei simulierte Hosts) mit LocalCoordinator, ohne FUSE."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from shfs import bitmap
+from shfs.blockdev import BlockDevice
+from shfs.common import FsBadHandle, FsBusy, FsExists, FsInvalid, FsIO, FsNoSpace, FsNotFound
+from shfs.coord import LocalCoordinator, LocalLockTable
+from shfs.fs import FileSystem
+from shfs.fsck import fsck
+from shfs.layout import EXTENT_SIZE
+from shfs.meta import read_bitmap
+
+MiB = 1024 * 1024
+
+
+@pytest.fixture
+def table() -> LocalLockTable:
+    return LocalLockTable()
+
+
+@pytest.fixture
+def mkhost(image, table):
+    opened: list[tuple[BlockDevice, FileSystem]] = []
+
+    def make(host_id: str = "host-a") -> FileSystem:
+        dev = BlockDevice(image)
+        fs = FileSystem(dev, LocalCoordinator(host_id, table))
+        fs.mount()
+        opened.append((dev, fs))
+        return fs
+
+    yield make
+    for dev, fs in opened:
+        fs.unmount()
+        dev.close()
+
+
+@pytest.fixture
+def fs(mkhost) -> FileSystem:
+    return mkhost("host-a")
+
+
+def used_extents(fs: FileSystem) -> list[int]:
+    return list(bitmap.iter_set(read_bitmap(fs.dev, fs.sb), 1, fs.sb.total_extents))
+
+
+def assert_clean(image: str) -> None:
+    r = fsck(image)
+    assert r.clean, r.errors
+
+
+def test_create_write_read(fs, image):
+    fh = fs.create("vm01.raw")
+    assert fs.write(fh, 0, b"hello") == 5
+    assert fs.read(fh, 0, 100) == b"hello"  # Short Read hinter size
+    fs.release(fh)
+    assert fs.listdir() == ["vm01.raw"]
+    st = fs.getattr("vm01.raw")
+    assert st.size == 5 and st.allocated == EXTENT_SIZE
+    fh = fs.open("vm01.raw")
+    assert fs.read(fh, 1, 3) == b"ell"
+    fs.release(fh)
+    assert_clean(image)
+
+
+def test_create_existing_and_bad_names(fs):
+    fs.release(fs.create("a"))
+    with pytest.raises(FsExists):
+        fs.create("a")
+    for bad in ("", ".", "..", "x/y"):
+        with pytest.raises(FsInvalid):
+            fs.create(bad)
+    with pytest.raises(FsNotFound):
+        fs.open("nope")
+
+
+def test_thin_one_gib_uses_eight_extents_and_holes_read_zero(fs, image):
+    """Fertig-Kriterium Milestone 2."""
+    fh = fs.create("big.raw")
+    chunk = os.urandom(4 * MiB)
+    for off in range(0, 1024 * MiB, len(chunk)):
+        fs.write(fh, off, chunk)
+    fs.release(fh)
+    assert len(used_extents(fs)) == 8
+    assert fs.getattr("big.raw").size == 1024 * MiB
+
+    # Loch: Datei auf 2 GiB vergrößern, hinten ein Byte schreiben.
+    fh = fs.open("big.raw", os.O_RDWR)
+    fs.write(fh, 2048 * MiB - 1, b"x")
+    assert len(used_extents(fs)) == 9
+    assert fs.read(fh, 1500 * MiB, 4096) == bytes(4096)
+    assert fs.read(fh, 2048 * MiB - 2, 10) == b"\0x"
+    assert fs.read(fh, 512 * MiB, len(chunk)) == chunk
+    fs.release(fh)
+    assert_clean(image)
+
+
+def test_write_across_extent_boundary(fs):
+    fh = fs.create("f")
+    data = os.urandom(MiB)
+    fs.write(fh, EXTENT_SIZE - 1000, data)
+    assert len(used_extents(fs)) == 2
+    assert fs.read(fh, EXTENT_SIZE - 1000, MiB) == data
+    fs.release(fh)
+
+
+def test_unlink_frees_extents_and_reuses_slot(fs, image):
+    fh = fs.create("a")
+    fs.write(fh, 0, b"secret")
+    fs.write(fh, 3 * EXTENT_SIZE, b"x")
+    fs.release(fh)
+    gen = fs.lookup("a").generation
+    assert len(used_extents(fs)) == 2
+    fs.unlink("a")
+    assert used_extents(fs) == []
+    assert fs.listdir() == []
+    # Gleicher Slot, generation + 1, und alte Daten sind weg (Extent wurde genullt).
+    fh = fs.create("b")
+    inode = fs.lookup("b")
+    assert inode.generation == gen + 1
+    fs.write(fh, 100, b"y")
+    assert fs.read(fh, 0, 6) == bytes(6)
+    fs.release(fh)
+    assert_clean(image)
+
+
+def test_unlink_busy_when_open(fs):
+    fh = fs.create("a")
+    with pytest.raises(FsBusy):
+        fs.unlink("a")
+    fs.release(fh)
+    fs.unlink("a")
+
+
+def test_truncate_grow_and_shrink(fs, image):
+    fh = fs.create("t")
+    fs.truncate("t", 10 * 2**30, fh=fh)  # sparse vergrößern
+    assert used_extents(fs) == []
+    fs.write(fh, 0, b"a" * 100)
+    fs.write(fh, 2 * EXTENT_SIZE, b"b" * 100)
+    assert len(used_extents(fs)) == 2
+    fs.truncate("t", 50, fh=fh)
+    assert len(used_extents(fs)) == 1
+    fs.truncate("t", 200, fh=fh)
+    # Was hinter der alten Größe lag, kommt nicht wieder.
+    assert fs.read(fh, 0, 200) == b"a" * 50 + bytes(150)
+    fs.release(fh)
+    assert fs.getattr("t").size == 200
+    # truncate über den Namen holt sich ein temporäres Writer-Lock.
+    fs.truncate("t", 0)
+    assert used_extents(fs) == []
+    assert fs.getattr("t").size == 0
+    assert_clean(image)
+
+
+def test_rename(fs):
+    fs.release(fs.create("a"))
+    fs.release(fs.create("b"))
+    with pytest.raises(FsExists):
+        fs.rename("a", "b")
+    fs.rename("a", "c")
+    assert sorted(fs.listdir()) == ["b", "c"]
+
+
+def test_read_only_handle_cannot_write(fs):
+    fs.release(fs.create("a"))
+    fh = fs.open("a", os.O_RDONLY)
+    with pytest.raises(FsBadHandle):
+        fs.write(fh, 0, b"x")
+    with pytest.raises(FsBusy):  # kein Upgrade
+        fs.open("a", os.O_RDWR)
+    fs.release(fh)
+
+
+def test_persistence_across_remount(image, table):
+    dev = BlockDevice(image)
+    fs = FileSystem(dev, LocalCoordinator("a", table))
+    fs.mount()
+    fh = fs.create("p")
+    fs.write(fh, 5, b"persist")
+    fs.release(fh)
+    dev.close()
+
+    dev = BlockDevice(image)
+    fs = FileSystem(dev, LocalCoordinator("b", table))
+    fs.mount()
+    fh = fs.open("p")
+    assert fs.read(fh, 0, 100) == b"\0" * 5 + b"persist"
+    fs.release(fh)
+    dev.close()
+
+
+def test_no_space(tmp_path):
+    from shfs.mkfs import mkfs
+    path = str(tmp_path / "small.img")
+    with open(path, "wb") as f:
+        os.ftruncate(f.fileno(), 3 * EXTENT_SIZE)  # 2 Daten-Extents
+    mkfs(path)
+    with BlockDevice(path) as dev:
+        fs = FileSystem(dev, LocalCoordinator())
+        fs.mount()
+        fh = fs.create("f")
+        fs.write(fh, 0, b"1")
+        fs.write(fh, EXTENT_SIZE, b"2")
+        with pytest.raises(FsNoSpace):
+            fs.write(fh, 2 * EXTENT_SIZE, b"3")
+        fs.release(fh)
+    assert_clean(path)
+
+
+# --- zwei simulierte Hosts -----------------------------------------------------
+
+
+def test_two_hosts_reader_writer_rules(mkhost):
+    a, b = mkhost("a"), mkhost("b")
+    fh = a.create("vm.raw")
+    a.write(fh, 0, b"from a")
+    with pytest.raises(FsBusy):
+        b.open("vm.raw", os.O_RDONLY)
+    with pytest.raises(FsBusy):
+        b.open("vm.raw", os.O_RDWR)
+    # ls auf B sieht die Datei, die Größe evtl. älter
+    assert b.listdir() == ["vm.raw"]
+    a.release(fh)
+
+    r1 = a.open("vm.raw")
+    r2 = b.open("vm.raw")
+    assert b.read(r2, 0, 6) == b"from a"
+    with pytest.raises(FsBusy):
+        b.open("vm.raw", os.O_WRONLY)  # Reader auf A
+    with pytest.raises(FsBusy):
+        b.unlink("vm.raw")
+    a.release(r1)
+    b.release(r2)
+    w = b.open("vm.raw", os.O_RDWR)
+    b.write(w, 0, b"from b")
+    b.release(w)
+    r = a.open("vm.raw")
+    assert a.read(r, 0, 6) == b"from b"
+    a.release(r)
+
+
+def test_two_hosts_share_free_map(mkhost, image):
+    a, b = mkhost("a"), mkhost("b")
+    fa, fb = a.create("a.raw"), b.create("b.raw")
+    for i in range(3):
+        a.write(fa, i * EXTENT_SIZE, b"a")
+        b.write(fb, i * EXTENT_SIZE, b"b")
+    a.release(fa)
+    b.release(fb)
+    ea = set(a.lookup("a.raw").allocated_extents())
+    eb = set(a.lookup("b.raw").allocated_extents())
+    assert len(ea) == len(eb) == 3 and not ea & eb
+    assert_clean(image)
+
+
+def test_fencing_makes_handles_unusable(mkhost):
+    a, b = mkhost("a"), mkhost("b")
+    fh = a.create("vm.raw")
+    a.write(fh, 0, b"x")
+    a.coord.fence()
+    with pytest.raises(FsIO):
+        a.write(fh, 0, b"y")
+    with pytest.raises(FsIO):
+        a.read(fh, 0, 1)
+    with pytest.raises(FsIO):
+        a.open("vm.raw")
+    # Der andere Host übernimmt das Image.
+    w = b.open("vm.raw", os.O_RDWR)
+    b.release(w)
+    # Nach dem Neu-Registrieren bleiben alte Handles tot, neue open() gehen wieder.
+    a.coord.reregister()
+    with pytest.raises(FsIO):
+        a.read(fh, 0, 1)
+    a.release(fh)
+    a.release(a.open("vm.raw"))

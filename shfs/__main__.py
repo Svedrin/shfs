@@ -15,6 +15,8 @@ def main(argv: list[str] | None = None) -> int:
         from .mkfs import main as run
     elif cmd == "dump":
         from .dump import main as run
+    elif cmd == "fsck":
+        from .fsck import main as run
     else:
         print(f"unbekannter Befehl: {cmd}", file=sys.stderr)
         return 2

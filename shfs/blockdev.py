@@ -131,6 +131,15 @@ class BlockDevice:
     def drop_cache(self, offset: int, length: int) -> None:
         os.posix_fadvise(self.fd_data, offset, length, os.POSIX_FADV_DONTNEED)
 
+    def zero_range(self, offset: int, length: int) -> None:
+        """Beliebigen Datenbereich nullen (z. B. das Ende eines Extents beim Verkleinern)."""
+        zeros = bytes(min(length, 1024 * 1024))
+        end = offset + length
+        while offset < end:
+            n = min(len(zeros), end - offset)
+            self.write_data(offset, zeros[:n])
+            offset += n
+
     def zero_extent(self, ext: int) -> None:
         """Extent auf der LUN nullen, bevor er einer Datei gehört.
 
