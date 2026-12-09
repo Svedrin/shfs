@@ -230,13 +230,15 @@ class FileSystem:
             self.log.info("create %r -> ino %d gen %d", name, new.ino, new.generation)
             self._name_hint[name] = new.ino
             # Zwischen Meta-Lock und Writer-Lock kann ein anderer Host die Datei öffnen.
+            # Epoche vor dem Lock merken: ein Lock aus einer alten Lease darf nie neu aussehen.
+            epoch = self.coord.epoch
             self.coord.lock_file(new.ino, "w")
             try:
                 inode = self._fresh_inode(new.ino, new.generation)
             except Exception:
                 self.coord.unlock_file(new.ino, "w")
                 raise
-            of = OpenFile(ino=new.ino, inode=inode, mode="w", epoch=self.coord.epoch)
+            of = OpenFile(ino=new.ino, inode=inode, mode="w", epoch=epoch)
             return self._new_handle(of)
 
     def open(self, name: str, flags: int = os.O_RDONLY) -> int:
@@ -253,6 +255,7 @@ class FileSystem:
                     self.coord.set_reader_count(of.ino, of.handles)
                 return fh
 
+            epoch = self.coord.epoch
             self.coord.lock_file(found.ino, mode)
             try:
                 # Die Datei kann inzwischen gelöscht und der Slot neu vergeben worden sein.
@@ -261,7 +264,7 @@ class FileSystem:
                 self.coord.unlock_file(found.ino, mode)
                 raise
             self._drop_cache(inode)
-            of = OpenFile(ino=inode.ino, inode=inode, mode=mode, epoch=self.coord.epoch)
+            of = OpenFile(ino=inode.ino, inode=inode, mode=mode, epoch=epoch)
             self.log.info("open %r ino %d (%s)", name, inode.ino, mode)
             return self._new_handle(of)
 
@@ -400,10 +403,11 @@ class FileSystem:
                 raise FsBusy(f"{name} ist auf diesem Host zum Lesen geöffnet")
             yield of
             return
+        epoch = self.coord.epoch
         self.coord.lock_file(found.ino, "w")
         try:
             inode = self._fresh_inode(found.ino, found.generation)
-            of = OpenFile(ino=inode.ino, inode=inode, mode="w", epoch=self.coord.epoch)
+            of = OpenFile(ino=inode.ino, inode=inode, mode="w", epoch=epoch)
             yield of
             if of.dirty:
                 self._commit_inode(of)
