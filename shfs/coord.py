@@ -158,13 +158,15 @@ class EtcdClient:
 class EtcdCoordinator:
     def __init__(self, endpoint: str, fs_uuid: str, host_id: str, *,
                  ttl: float = LEASE_TTL, keepalive: float = KEEPALIVE_INTERVAL,
-                 fence_after: float = FENCE_AFTER) -> None:
+                 fence_after: float = FENCE_AFTER,
+                 meta_lock_timeout: float = META_LOCK_TIMEOUT) -> None:
         if "/" in host_id or not host_id:
             raise ValueError(f"ungültige host_id {host_id!r}")
         self.etcd = EtcdClient(endpoint)
         self.prefix = f"/shfs/{fs_uuid}/"
         self.host_id = host_id
         self.ttl, self.keepalive_interval, self.fence_after = ttl, keepalive, fence_after
+        self.meta_lock_timeout = meta_lock_timeout
         self.log = host_logger("coord", host_id)
 
         self.lease = 0
@@ -269,7 +271,7 @@ class EtcdCoordinator:
     @contextmanager
     def meta_lock(self) -> Iterator[None]:
         key = self._k("meta-lock")
-        deadline = time.monotonic() + META_LOCK_TIMEOUT
+        deadline = time.monotonic() + self.meta_lock_timeout
         waited = False
         while True:
             self.check()
@@ -284,7 +286,7 @@ class EtcdCoordinator:
                 rev = int(res["header"]["revision"])
                 break
             if time.monotonic() > deadline:
-                raise FsAgain("meta-lock: Timeout nach 30 s")
+                raise FsAgain(f"meta-lock: Timeout nach {self.meta_lock_timeout:.0f} s")
             if not waited:
                 holder = self._holder(res)
                 self.log.info("meta-lock: belegt von %s, warte", holder)
