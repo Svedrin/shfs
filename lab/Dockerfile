@@ -1,0 +1,11 @@
+# Testumgebung für FUSE-Integrationstests: zwei Daemons in einem Container simulieren zwei Hosts.
+FROM python:3.12-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends fuse3 qemu-utils procps curl \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY pyproject.toml ./
+COPY shfs ./shfs
+RUN pip install --no-cache-dir -e '.[test]'
+COPY tests ./tests
+COPY lab ./lab
