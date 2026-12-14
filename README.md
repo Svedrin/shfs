@@ -7,7 +7,7 @@ entweder genau einen Writer oder beliebig viele Reader. Koordiniert wird über e
 wahr ist aber nur, was auf der Disk steht.
 
 Es geht ums Lernen, nicht um Produktionsreife. Grundlage ist die Spezifikation
-[SHFS – Shared-Disk-Dateisystem für VM-Images](./SHFS – Shared-Disk-Dateisystem für VM-Images (Spec).pdf).
+[SHFS – Shared-Disk-Dateisystem für VM-Images](SHFS_Shared-Disk-Dateisystem_für_VM-Images.pdf).
 
 ## Schnellstart (ein Rechner, ohne etcd)
 
