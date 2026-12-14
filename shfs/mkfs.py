@@ -63,6 +63,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--uuid", type=uuid.UUID, help="feste fs_uuid statt einer zufälligen")
     args = p.parse_args(argv)
 
+    if not args.size and not os.path.exists(args.device):
+        p.error(f"{args.device} existiert nicht. Für eine neue Image-Datei die Größe "
+                f"angeben, z. B.: shfs mkfs {args.device} --size 10G")
     if args.size:
         size = parse_size(args.size)
         with open(args.device, "ab") as f:
