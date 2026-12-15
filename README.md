@@ -9,6 +9,10 @@ wahr ist aber nur, was auf der Disk steht.
 Es geht ums Lernen, nicht um Produktionsreife. Grundlage ist die Spezifikation
 [SHFS – Shared-Disk-Dateisystem für VM-Images](SHFS_Shared-Disk-Dateisystem_für_VM-Images.pdf).
 
+Auf einem Proxmox-Cluster kann alternativ auch das Cluster-Dateisystem `/etc/pve`
+als Lock-Mechanismus verwendet werden. Dies ist unter
+[SHFS-Erweiterung: PveCoordinator](SHFS-Erweiterung_PveCoordinator.pdf) spezifiziert.
+
 ## Schnellstart (ein Rechner, ohne etcd)
 
 ```bash
