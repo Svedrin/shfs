@@ -118,6 +118,42 @@ Die `lab/`-Skripte brauchen Docker; FUSE läuft dort im Container
 | 6 Echte Hosts über iSCSI | Anleitung unten | braucht echte Maschinen |
 | 7 Lease-Verlust | simuliert | `lab/lease-loss.sh` (Netz-Trennung statt iptables) |
 
+## VMs mit Alpine Linux auf SHFS betreiben
+
+1. SHFS mounten wie oben beschrieben:
+
+        shfs mount /tmp/lun.img /mnt/a --etcd http://127.0.0.1:2379 --host-id a &
+
+2. VM-Image erzeugen:
+
+        qemu-img create -f qcow2 /mnt/a/image.qcow2
+
+3. [Alpine runterladen](https://alpinelinux.org/downloads/), z.B. die "Virtual"-Variante.
+
+4. KVM mit dem ISO-Image starten:
+
+        qemu-system-x86_64 -enable-kvm -m 1024 -cpu host \
+          -cdrom ~/Downloads/alpine-virt-3.25.1-x86_64.iso \
+          -drive file=/mnt/a/image.qcow2,if=virtio \
+          -boot d -nographic
+
+    Logge dich als `root` ein und starte `setup-alpine` um Alpine auf der Festplatte zu installieren.
+
+5. Beende die VM und starte sie von der Disk neu, ohne das ISO-Image:
+
+        qemu-system-x86_64 -enable-kvm -m 1024 -cpu host \
+          -drive file=/mnt/a/image.qcow2,if=virtio \
+          -boot d -nographic
+
+6. Schau im SHFS Dump nach, ob das Image Extents allokiert:
+
+        Inode-Tabelle: 3 Dateien von 4096 Slots
+            ino  gen mode       uid:gid           size  ext  mtime                name / extents
+              0    1 -rw-r--r-- 1000:1000   1216806912   10  2026-12-15 21:15:07  image.qcow2
+                                                                                  -> 1, 17-25
+
+Viel Spaß mit deinem lokalen Alpine :)
+
 ## Lab mit echten Hosts (Milestone 6 und 7)
 
 Target-Host (LIO) mit einer 100-GiB-LUN und etcd:
