@@ -36,13 +36,14 @@ from .common import (
     host_logger,
 )
 from .coord import EtcdCoordinator, LocalCoordinator, LockMode
+from .coord_pve import PveCoordinator
 from .journal import Journal, Transaction
 from .layout import (
     BLOCK_SIZE, EXTENT_SIZE, INODE_USED, MAX_FILE_SIZE, Inode, bitmap_location, encode_name,
 )
 from .meta import read_bitmap, read_inode, read_superblock, scan_inodes
 
-Coordinator = EtcdCoordinator | LocalCoordinator
+Coordinator = EtcdCoordinator | LocalCoordinator | PveCoordinator
 
 
 @dataclass
