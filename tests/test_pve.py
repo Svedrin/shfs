@@ -343,3 +343,13 @@ def test_filesystem_with_two_pve_hosts(coords, pve, image):
         for d in devs:
             d.close()
     assert fsck(image).clean
+
+
+def test_online_fsck_next_to_running_daemon(coords, pve, image):
+    a = coords("pve1")
+    a.lock_file(1, "w")
+    # fsck runs on the same node, so it has the same node name. It must neither be
+    # refused as a second daemon nor remove the daemon's lock entries.
+    assert fsck(image, pve_root=pve.root).clean
+    assert pve.lock_file(1)["writer"] == "pve1"
+    assert not pve.meta_held()

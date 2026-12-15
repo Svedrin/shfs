@@ -171,7 +171,7 @@ def repair(dev: BlockDevice, sb: Superblock, journal: Journal) -> list[str]:
 
 
 def fsck(path: str, *, do_repair: bool = False, etcd: str | None = None,
-         host_id: str = "fsck") -> Report:
+         pve_root: str | None = None, host_id: str = "fsck") -> Report:
     with BlockDevice(path, readonly=not do_repair) as dev:
         sb = read_superblock(dev)
         coord = None
@@ -179,6 +179,12 @@ def fsck(path: str, *, do_repair: bool = False, etcd: str | None = None,
             from .coord import EtcdCoordinator
             coord = EtcdCoordinator(etcd, str(sb.fs_uuid), host_id)
             coord.start()
+        elif pve_root:
+            from .coord_pve import PveCoordinator
+            coord = PveCoordinator(str(sb.fs_uuid), root=pve_root)
+            # Without registering, because the host_id is the node name, and a daemon on
+            # the same node uses the same name. Registering would remove its lock entries.
+            coord.start(register=False)
         try:
             journal = Journal(dev, sb, host_id, check=coord.check if coord else None,
                               guard=coord.check_meta_lock if coord else None)
@@ -198,11 +204,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("device")
     p.add_argument("--repair", action="store_true", help="Fehler beheben, soweit möglich")
     p.add_argument("--etcd", help="online prüfen: Meta-Lock über diesen etcd holen")
+    p.add_argument("--coord", choices=["etcd", "pve"],
+                   help="online prüfen: mit pve das Meta-Lock über /etc/pve holen")
+    p.add_argument("--pve-root", default="/etc/pve", help="Mountpunkt von pmxcfs")
     p.add_argument("--host-id", default="fsck")
     args = p.parse_args(argv)
+    if args.coord == "etcd" and not args.etcd:
+        p.error("--coord etcd braucht --etcd URL")
 
     try:
-        r = fsck(args.device, do_repair=args.repair, etcd=args.etcd, host_id=args.host_id)
+        r = fsck(args.device, do_repair=args.repair, etcd=args.etcd,
+                 pve_root=args.pve_root if args.coord == "pve" else None, host_id=args.host_id)
     except FsCorrupt as e:
         print(f"FEHLER: {e}")
         return 2
