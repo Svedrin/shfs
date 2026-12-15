@@ -100,6 +100,17 @@ def test_file_lock_rules(coords, fs_uuid):
     assert keys(fs_uuid)["files/1/writer"] == "a"
 
 
+def test_upgrade_reader_to_writer(coords, fs_uuid):
+    a = coords("a")
+    a.lock_file(1, "r")
+    a.lock_file(1, "w")  # Our own reader key does not conflict.
+    a.unlock_file(1, "r")
+    assert keys(fs_uuid)["files/1/writer"] == "a"
+    assert "files/1/readers/a" not in keys(fs_uuid)
+    a.unlock_file(1, "w")
+    assert "files/1/writer" not in keys(fs_uuid)
+
+
 def test_unlock_does_not_delete_foreign_key(coords, fs_uuid):
     a, b = coords("a"), coords("b")
     a.lock_file(5, "w")

@@ -309,10 +309,7 @@ class FileSystem:
             of = self._current(found.ino)
             if of is not None:
                 if mode == "w" and of.mode == "r":
-                    # An upgrade would have to swap our reader key in etcd for a writer
-                    # key, without a moment in which another host could take the writer
-                    # lock in between. The spec does not offer upgrades, so we refuse.
-                    raise FsBusy(f"{name}: kein Upgrade von Lesen auf Schreiben")
+                    self._upgrade(of)
                 fh = self._new_handle(of)
                 if of.mode == "r":
                     self.coord.set_reader_count(of.ino, of.handles)
@@ -329,6 +326,30 @@ class FileSystem:
             of = OpenFile(ino=inode.ino, inode=inode, mode=mode, epoch=epoch)
             self.log.info("open %r ino %d (%s)", name, inode.ino, mode)
             return self._new_handle(of)
+
+    def _upgrade(self, of: OpenFile) -> None:
+        """ Turn this host's reader lock on `of` into a writer lock.
+
+            QEMU opens an image read-only first, and then opens it a second time with
+            O_RDWR while the first descriptor is still open. Without an upgrade, every
+            VM start on SHFS fails with EBUSY.
+
+            We acquire the writer lock while we still hold the reader lock, and drop the
+            reader lock only afterwards. The coordinators ignore our own reader entry
+            when they check for readers, so the writer lock succeeds if no other host
+            reads the file. Releasing the reader lock first would leave a moment in
+            which another host could take the writer lock, and then our read-only
+            handles would read a file that someone else is changing.
+
+            The lock stays a writer lock until the last handle is released, even if the
+            read-write handle is closed first. Downgrading would have the same gap.
+        """
+        self.coord.lock_file(of.ino, "w", generation=of.inode.generation)
+        self.coord.unlock_file(of.ino, "r")
+        # No other host could write while we held the reader lock, so the in-RAM inode
+        # is still what is on disk.
+        of.mode = "w"
+        self.log.info("upgrade ino %d: r -> w", of.ino)
 
     def release(self, fh: int) -> None:
         with self._lock:

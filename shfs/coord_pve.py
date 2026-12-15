@@ -727,5 +727,11 @@ class PveCoordinator:
             elif state["writer"] == self.host_id:
                 state["writer"] = None
         self._change_own(ino, "unlock", change)
-        if self._held.pop(ino, None) is not None:
+        # During an upgrade from reader to writer, lock_file() has already replaced our
+        # entry with ("w", generation) when the reader lock is released. Forgetting the
+        # entry then would make the later unlock of the writer lock a no-op, and the
+        # writer entry would block the file on all nodes until our next registration.
+        held = self._held.get(ino)
+        if held is not None and held[0] == mode:
+            del self._held[ino]
             self.log.info("unlock %s ino=%d", mode, ino)

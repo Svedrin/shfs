@@ -177,9 +177,31 @@ def test_read_only_handle_cannot_write(fs):
     fh = fs.open("a", os.O_RDONLY)
     with pytest.raises(FsBadHandle):
         fs.write(fh, 0, b"x")
-    with pytest.raises(FsBusy):  # There is no upgrade from reader to writer.
-        fs.open("a", os.O_RDWR)
     fs.release(fh)
+
+
+def test_upgrade_reader_to_writer(mkhost):
+    """ QEMU opens an image read-only and then O_RDWR, while the first handle stays open. """
+    a, b = mkhost("a"), mkhost("b")
+    a.release(a.create("vm.qcow2"))
+    r = a.open("vm.qcow2")
+    rb = b.open("vm.qcow2")
+    with pytest.raises(FsBusy):  # B reads the file, so A cannot become the writer.
+        a.open("vm.qcow2", os.O_RDWR)
+    b.release(rb)
+    w = a.open("vm.qcow2", os.O_RDWR)
+    a.write(w, 0, b"upgraded")
+    assert a.read(r, 0, 8) == b"upgraded"
+    with pytest.raises(FsBusy):
+        b.open("vm.qcow2")
+    # The writer lock stays until the last handle is gone, also the read-only one.
+    a.release(w)
+    with pytest.raises(FsBusy):
+        b.open("vm.qcow2")
+    a.release(r)
+    rb = b.open("vm.qcow2")
+    assert b.read(rb, 0, 8) == b"upgraded"
+    b.release(rb)
 
 
 def test_persistence_across_remount(image, table):

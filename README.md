@@ -217,6 +217,12 @@ nach spätestens 120 s, und `recover()` spielt das Journal ein (im Log: `journal
   alten Epoche liefern dauerhaft EIO, neue `open`-Aufrufe gehen nach der
   Neu-Registrierung wieder. Lock-Keys werden nur gelöscht, wenn ihre `create_revision`
   noch die eigene ist – so löscht ein Host nie einen fremden oder neueren Key.
+* **Upgrade von Lesen auf Schreiben.** Die Spec sagt EBUSY, aber QEMU öffnet ein Image
+  erst read-only und dann, bei noch offenem ersten Deskriptor, mit `O_RDWR` – jeder
+  VM-Start scheiterte daran. Hält nur dieser Host Reader-Locks, holt `open` das
+  Writer-Lock, während das Reader-Lock noch gilt, und gibt erst danach das Reader-Lock
+  frei; es gibt also keinen Moment ohne Lock. Liest ein anderer Host, bleibt es bei
+  EBUSY. Zurückgestuft wird nicht: Das Writer-Lock fällt erst mit dem letzten Handle.
 * **`chmod`, `chown`, `utimens`** sind zusätzlich implementiert (brauchen das Writer-Lock),
   weil `cp`, `touch` & Co. sie aufrufen.
 * **Unmount widerruft die Lease**, damit alle Locks sofort frei sind und nicht erst nach

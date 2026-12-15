@@ -106,6 +106,16 @@ expect_err "busy" "schreibendes open auf A, während B liest" bash -c "echo x >>
 exec 3<&- 4<&-
 check "nach dem Schließen: B schreibt" bash -c "echo neu >> '$B/vm02.raw'"
 
+# QEMU opens an image read-only first, and then a second time with O_RDWR while the
+# first descriptor stays open.
+open_fd 3 "<" "$A/vm02.raw"
+open_fd 4 "<>" "$A/vm02.raw" && ok "Upgrade: O_RDWR neben O_RDONLY auf A"
+etcd_keys "$PREFIX" | grep -q "files/1/writer host-a" && \
+! etcd_keys "$PREFIX" | grep -q "files/1/readers/host-a" && ok "etcd: Reader-Key durch Writer-Key ersetzt" \
+    || fail "etcd: Upgrade nicht in etcd sichtbar"
+expect_err "busy" "lesendes open auf B nach dem Upgrade" cat "$B/vm02.raw"
+exec 3<&- 4<&-
+
 step "Milestone 5: kill -9 gibt die Locks nach etwa 10 s frei"
 open_fd 3 ">>" "$A/vm02.raw"
 kill -9 "${PID[host-a]}"

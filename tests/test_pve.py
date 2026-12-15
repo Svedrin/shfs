@@ -189,6 +189,17 @@ def test_file_lock_rules(coords, pve):
     assert pve.lock_file(1)["writer"] == "pve1"
 
 
+def test_upgrade_reader_to_writer(coords, pve):
+    a = coords("pve1")
+    a.lock_file(1, "r")
+    a.lock_file(1, "w")  # Our own reader entry does not conflict.
+    a.unlock_file(1, "r")
+    assert pve.lock_file(1)["writer"] == "pve1"
+    assert pve.lock_file(1)["readers"] == {}
+    a.unlock_file(1, "w")
+    assert pve.lock_file(1) is None
+
+
 def test_reader_count(coords, pve):
     a = coords("pve1")
     a.lock_file(2, "r")
