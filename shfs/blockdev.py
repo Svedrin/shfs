@@ -119,6 +119,27 @@ class BlockDevice:
     #  read_blocks() does the same thing in reverse: aligned buffer, preadv into it,
     #  then bytes(buf) copies the result out.
     #
+    #  The copy is needed here: the finally block closes the mmap right after, which
+    #  releases its memory. A bytes object that still pointed into that memory would
+    #  point at freed memory. Python wouldn't even let you try that: mmap.close()
+    #  raises BufferError as long as a memoryview on it still exists.
+    #
+    #  Ways to avoid it, and why they aren't worth it:
+    #  - Return a memoryview and don't close the mmap: the mmap would then live as
+    #    long as the caller holds on to the data. All callers would get a memoryview
+    #    instead of bytes. The parsing code (struct.unpack, CRC) could handle that,
+    #    but buffer lifetimes would be scattered across the code.
+    #  - Reuse one aligned buffer for the whole time: that saves the mmap/munmap per
+    #    read, but the copy out stays. Callers keep the data, and the next read would
+    #    overwrite the buffer.
+    #
+    #  The cost is negligible: a metadata read is usually one 4 KiB block. Copying
+    #  that takes well under a microsecond. The preadv before it goes to the disk with
+    #  O_DIRECT, which means tens of microseconds to milliseconds. Even the
+    #  mmap/munmap syscalls around it cost more than the copy. And none of this is on
+    #  the hot path: reads and writes of VM data go through read_data/write_data
+    #  without mmap.
+    #
     #  It's the Python version of posix_memalign() in C, which Python has no direct
     #  equivalent for.
 
