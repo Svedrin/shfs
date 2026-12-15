@@ -1,6 +1,6 @@
-"""Gemeinsame Kleinigkeiten: Exceptions (eine pro errno), Logging mit Host-ID, Crash-Punkte.
+"""Small things that all modules share: exceptions, logging and crash points.
 
-Keine I/O auf der LUN, keine Abhängigkeiten zu anderen SHFS-Modulen.
+This module does no I/O on the LUN and imports no other SHFS module.
 """
 
 from __future__ import annotations
@@ -11,7 +11,9 @@ import os
 
 
 # --- Exceptions ------------------------------------------------------------
-# Jede Exception trägt ihren errno. Erst fuse_adapter.py übersetzt sie in Fehlercodes.
+# There is one exception class per errno value. The core raises these instead of
+# OSError, so that it does not depend on FUSE. fuse_adapter.py reads the errno attribute
+# and turns it into the error code that the calling process sees.
 
 
 class FsError(Exception):
@@ -39,13 +41,13 @@ class FsAgain(FsError):
 
 
 class FsIO(FsError):
-    """Fencing, verlorene Lease, ungültiges Handle."""
+    """ This host has lost its lease, or the handle belongs to an expired lease. """
 
     errno = errno.EIO
 
 
 class FsCorrupt(FsError):
-    """CRC-Fehler oder kaputte Strukturen auf der Disk."""
+    """ A CRC mismatch or a damaged structure on disk. """
 
     errno = errno.EIO
 
@@ -75,9 +77,10 @@ class _HostAdapter(logging.LoggerAdapter):
 
 
 def host_logger(name: str, host_id: str) -> logging.LoggerAdapter:
-    """Logger, der jeder Zeile die Host-ID voranstellt.
+    """ Return a logger that prefixes every line with the host ID.
 
-    Mit zwei Hosts nebeneinander liest sich das Log dann wie ein Protokoll.
+        With the logs of two hosts side by side, you can follow which host took which
+        lock and wrote which transaction.
     """
     return _HostAdapter(logging.getLogger(f"shfs.{name}"), {"host": host_id})
 
@@ -90,15 +93,20 @@ def setup_logging(level: int = logging.INFO) -> None:
     )
 
 
-# --- Crash-Punkte ----------------------------------------------------------
+# --- Crash points -----------------------------------------------------------
 
 CRASH_ENV = "SHFS_CRASH_AT"
 
 
 def crash_point(name: str) -> None:
-    """Stirbt sofort mit os._exit(1), wenn SHFS_CRASH_AT == name.
+    """ Exit immediately with os._exit(1) if SHFS_CRASH_AT equals `name`.
 
-    Bekannte Punkte: before_commit, after_commit, after_checkpoint.
+        The journal calls this at before_commit, after_commit and after_checkpoint. The
+        crash tests use it to stop a transaction at each of these points, and then check
+        that recovery leaves a consistent file system.
+
+        os._exit() skips all cleanup, including finally blocks and the lease revoke on
+        unmount. That is what we want, because a real crash does not clean up either.
     """
     if os.environ.get(CRASH_ENV) == name:
         logging.getLogger("shfs.crash").warning("SHFS_CRASH_AT=%s -> os._exit(1)", name)

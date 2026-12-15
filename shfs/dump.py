@@ -1,7 +1,8 @@
-"""dump: zeigt Superblock, Journal-Header, belegte Extents und alle Inodes lesbar an.
+"""dump: print the superblock, the journal header, the used extents and all inodes.
 
-Das wichtigste Lernwerkzeug: Es liest nur, braucht keine Locks und zeigt genau das,
-was auf der Disk steht.
+This is the main tool for learning how SHFS works. It only reads, takes no locks, and
+shows exactly what is on disk, including a committed journal transaction that has not
+been checkpointed yet.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ def fmt_size(n: int) -> str:
 
 
 def ranges(nums: list[int]) -> str:
-    """[1,2,3,7,9,10] -> '1-3, 7, 9-10'"""
+    """ Format a list of numbers as ranges, so that [1, 2, 3, 7, 9, 10] becomes "1-3, 7, 9-10". """
     spans: list[list[int]] = []
     for n in sorted(nums):
         if spans and spans[-1][1] == n - 1:

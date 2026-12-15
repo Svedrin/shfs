@@ -1,19 +1,26 @@
-"""On-Disk-Layout von SHFS: Konstanten, Superblock, Inode, Journal-Header. Keine I/O.
+"""The on-disk layout of SHFS: constants, superblock, inode and journal header.
 
-Extent 0 (die ersten 128 MiB) hält die Metadaten, ab Extent 1 kommen Daten.
+This module only converts between bytes and dataclasses. It does no I/O.
+
+The first extent, the first 128 MiB of the LUN, holds the metadata. Data starts at
+extent 1. That is why an extent map entry of 0 can mean "no extent allocated yet".
+In 4 KiB blocks:
 
     Block 0            Superblock
-    Block 1-1024       Journal (1 Header, 1 Deskriptor, 1022 Datenblöcke)
-    Block 1025-1280    Allocation-Bitmap (1 Bit pro Extent)
-    Block 1281-2047    Reserve
-    Block 2048-6143    Inode-Tabelle (4096 Inodes à 4 KiB)
-    Block 6144-32767   Reserve
-    ab Extent 1        Daten
+    Block 1-1024       Journal: one header, one descriptor, 1022 data blocks
+    Block 1025-1280    Allocation bitmap, one bit per extent
+    Block 1281-2047    Reserved
+    Block 2048-6143    Inode table, 4096 inodes of 4 KiB each
+    Block 6144-32767   Reserved
+    Extent 1 onwards   Data
 
-Alle Integer sind Little Endian. Superblock, Inodes und Journal-Header tragen eine
-CRC32 (zlib.crc32), berechnet über den Block, während das CRC-Feld 0 ist.
-Die Bitmap-Blöcke tragen keine eigene CRC (sonst passten keine 2^23 Bits hinein);
-sie werden nur über das Journal verändert, dessen Transaktion eine CRC hat.
+All integers are little endian. The superblock, the inodes and the journal header carry
+a CRC32 computed with zlib.crc32 over the whole block, with the CRC field set to zero
+during the computation.
+
+The bitmap blocks have no CRC of their own. The spec asks for 2^23 bits in 1 MiB of
+bitmap, which leaves no room for one. Every change to the bitmap goes through the
+journal, and the journal transaction has a CRC.
 """
 
 from __future__ import annotations
@@ -25,7 +32,7 @@ from dataclasses import dataclass, field
 
 from .common import FsCorrupt, FsNameTooLong
 
-# --- Geometrie -------------------------------------------------------------
+# --- Geometry ---------------------------------------------------------------
 
 BLOCK_SIZE = 4096
 EXTENT_SIZE = 128 * 1024 * 1024
@@ -39,20 +46,25 @@ BITMAP_BLOCKS = 256
 INODE_START = 2048
 INODE_COUNT = 4096
 
-BITS_PER_BITMAP_BLOCK = BLOCK_SIZE * 8  # 32768 Extents pro Bitmap-Block
-MAX_EXTENTS = BITMAP_BLOCKS * BITS_PER_BITMAP_BLOCK  # 8 388 608 = 1 PiB
+BITS_PER_BITMAP_BLOCK = BLOCK_SIZE * 8  # 32768 extents per bitmap block
+MAX_EXTENTS = BITMAP_BLOCKS * BITS_PER_BITMAP_BLOCK  # 8388608 extents, which is 1 PiB
 
 EXTENT_MAP_ENTRIES = 896
 MAX_FILE_SIZE = EXTENT_MAP_ENTRIES * EXTENT_SIZE  # 112 GiB
 MAX_NAME_LEN = 255
 
-JOURNAL_MAX_BLOCKS = JOURNAL_BLOCKS - 2  # 1022
+JOURNAL_MAX_BLOCKS = JOURNAL_BLOCKS - 2  # 1022, minus header and descriptor
 
 FS_VERSION = 1
 
 
 def crc_block(buf: bytes | bytearray, crc_offset: int) -> int:
-    """CRC32 über den Block, mit dem 4-Byte-CRC-Feld als Nullen gerechnet."""
+    """ Compute the CRC32 of a block as if its 4 byte CRC field at `crc_offset` were zero.
+
+        A block cannot contain its own checksum while the checksum is computed. So
+        whoever writes the block computes the CRC with the field zeroed and stores it
+        there, and whoever reads the block computes it the same way and compares.
+    """
     c = zlib.crc32(buf[:crc_offset])
     c = zlib.crc32(b"\0\0\0\0", c)
     return zlib.crc32(buf[crc_offset + 4 :], c)
@@ -121,7 +133,11 @@ class Superblock:
 
     @property
     def bitmap_blocks_used(self) -> int:
-        """Bitmap-Blöcke, die tatsächlich Extents der LUN beschreiben."""
+        """ The number of bitmap blocks that hold bits for extents that exist on this LUN.
+
+            A 100 GiB LUN has 800 extents, so only the first bitmap block matters. Reading
+            just that block is much cheaper than reading all 256.
+        """
         return -(-self.total_extents // BITS_PER_BITMAP_BLOCK)
 
     def inode_block(self, ino: int) -> int:
@@ -177,7 +193,11 @@ class Inode:
 
     @classmethod
     def unpack(cls, ino: int, buf: bytes | bytearray) -> Inode:
-        """Ein komplett leerer Block ist ein nie benutzter Slot (generation 0)."""
+        """ Parse an inode block. A block of zeros is a slot that has never been used.
+
+            mkfs zeroes the inode table, so a zeroed block has no magic and no CRC. We
+            treat it as a free slot with generation 0 instead of reporting corruption.
+        """
         if is_zero_block(buf):
             return cls(ino=ino)
         (magic, crc, flags, gen, mode, uid, gid, _pad, size, mtime, ctime,
@@ -197,7 +217,11 @@ class Inode:
 
 
 def peek_inode_used(buf: bytes | bytearray) -> bool:
-    """Billige Vorprüfung beim Scannen der Tabelle, ohne CRC und Extent-Map."""
+    """ Check the magic and the USED flag, without checking the CRC or parsing the extent map.
+
+        Scanning the inode table looks at 4096 blocks, and usually most of them are
+        free. This check lets the scan skip free slots without the cost of a full parse.
+    """
     return buf[0:4] == INODE_MAGIC and bool(struct.unpack_from("<I", buf, 8)[0] & INODE_USED)
 
 
@@ -230,7 +254,7 @@ class JournalHeader:
 
     @classmethod
     def unpack(cls, buf: bytes) -> JournalHeader | None:
-        """None, wenn kein Journal-Header erkennbar ist."""
+        """ Parse a journal header. Returns None if the block has no journal magic. """
         magic, crc, seq, state, n = _JH.unpack_from(buf)
         if magic != JOURNAL_MAGIC:
             return None
@@ -238,7 +262,10 @@ class JournalHeader:
 
 
 def journal_crc(header: JournalHeader, descriptor: bytes, data: list[bytes]) -> int:
-    """CRC über Header (mit crc=0), Deskriptor und alle Datenblöcke."""
+    """ Compute the transaction CRC over the header, the descriptor and all data blocks.
+
+        The header's own CRC field counts as zero, as in crc_block().
+    """
     c = crc_block(JournalHeader(header.seq, header.state, header.n_blocks).pack(), _JH_CRC_OFF)
     c = zlib.crc32(descriptor, c)
     for d in data:
@@ -258,7 +285,7 @@ def unpack_descriptor(buf: bytes, n: int) -> list[int]:
     return list(struct.unpack_from(f"<{n}Q", buf))
 
 
-# --- Adressrechnung ----------------------------------------------------------
+# --- Address calculation ----------------------------------------------------
 
 
 def extent_offset(ext: int) -> int:
@@ -266,5 +293,8 @@ def extent_offset(ext: int) -> int:
 
 
 def bitmap_location(ext: int) -> tuple[int, int]:
-    """(Index des Bitmap-Blocks relativ zum Bitmap-Start, Bit-Index innerhalb des Blocks)."""
+    """ Return which bitmap block holds the bit for `ext`, and the bit's index in that block.
+
+        The block index is relative to the start of the bitmap area.
+    """
     return divmod(ext, BITS_PER_BITMAP_BLOCK)

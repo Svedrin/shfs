@@ -1,9 +1,9 @@
-"""shfs <befehl>
+"""shfs <command>
 
-    shfs mkfs  <dev> [--size 10G]          Dateisystem anlegen
-    shfs dump  <dev> [--inode N]           Metadaten lesbar anzeigen
-    shfs fsck  <dev> [--repair] [--etcd …] Konsistenz prüfen
-    shfs mount <dev> <mnt> --etcd http://… --host-id …
+    shfs mkfs  <dev> [--size 10G]            create a file system
+    shfs dump  <dev> [--inode N]             print the metadata
+    shfs fsck  <dev> [--repair] [--etcd URL] check consistency
+    shfs mount <dev> <mnt> --etcd URL --host-id ID
 """
 
 from __future__ import annotations
@@ -36,7 +36,10 @@ def mount(argv: list[str]) -> int:
     setup_logging(logging.DEBUG if args.verbose else logging.INFO)
     log = logging.getLogger("shfs.main")
 
-    # Reihenfolge laut Spec: Superblock prüfen, Lease holen, registrieren, Keepalive, FUSE.
+    # The order follows the spec. We read the superblock first, because its UUID is part
+    # of every etcd key. Then we get the lease, register the host and start the keepalive
+    # thread, which coord.start() does. FUSE comes last, so that no request can arrive
+    # before this host is allowed to take locks.
     dev = BlockDevice(args.device)
     sb = read_superblock(dev)
     if args.etcd:

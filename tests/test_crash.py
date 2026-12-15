@@ -1,8 +1,12 @@
-"""Milestone 3: Journal und Crash-Recovery mit SHFS_CRASH_AT.
+"""Milestone 3: the journal and crash recovery, tested with SHFS_CRASH_AT.
 
-Jeder Fall führt eine Operation in einem Kindprozess aus, der an einem Crash-Punkt mit
-os._exit(1) stirbt. Danach muss fsck sauber sein, sobald recover() gelaufen ist, und die
-Operation ist entweder ganz passiert (ab after_commit) oder gar nicht (before_commit).
+Each case runs one operation in a child process, which dies with os._exit(1) at one of
+the crash points. Running the operation in a separate process makes the crash real:
+no finally block runs, and nothing is flushed that the code did not flush itself.
+
+After the crash, fsck must report a clean file system as soon as recover() has run.
+The operation must either have happened completely, if the crash came after the
+commit, or not at all, if it came before.
 """
 
 from __future__ import annotations
@@ -34,7 +38,9 @@ fs.mount()
 """
 
 OPS = {
-    # name: (Vorbereitung im Testprozess, Operation im Kindprozess, Prüfung: passiert?)
+    # Each entry maps a name to three things: a setup function that runs in the test
+    # process, the operation that runs in the child process, and a function that tells
+    # whether the operation took effect.
     "create": (
         None,
         "fs.create('new.raw')",
@@ -92,11 +98,12 @@ def test_crash_and_recover(image, op, point):
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "NICHT ABGESTÜRZT" not in proc.stdout
 
-    # Nach Schritt 2 (Commit) steht der Header auf COMMITTED, bis Schritt 4 ihn leert.
+    # From step 2 of a commit onwards, the header says COMMITTED until step 4 clears it.
+    # So after a crash at after_commit or after_checkpoint, the journal is not empty.
     before = fsck(image)
     assert before.journal_pending == (point != "before_commit"), before.errors
 
-    # Der nächste Inhaber des Meta-Locks räumt auf (hier: beim Mount).
+    # The next holder of the meta lock cleans up. Here that happens during mount.
     with BlockDevice(image) as dev:
         fs = FileSystem(dev, LocalCoordinator("next"))
         fs.mount()
@@ -106,7 +113,11 @@ def test_crash_and_recover(image, op, point):
 
 
 def test_recover_is_idempotent(image):
-    """Ein Crash während recover() selbst: einfach nochmal einspielen."""
+    """ Crash during recover() itself, then recover again.
+
+        Because the journal stores whole blocks, replaying a transaction a second time
+        writes the same blocks again and gives the same result.
+    """
     proc = run_crashing(image, "fs.create('x')", "after_commit")
     assert proc.returncode == 1
     with BlockDevice(image) as dev:
@@ -134,7 +145,7 @@ def test_committed_header_with_bad_crc_is_ignored(image):
 
 
 def test_fsck_repair_frees_orphans(image):
-    """Ein Extent, der in der Bitmap belegt ist, aber keiner Datei gehört."""
+    """ An extent that the bitmap marks as used, but that no file references. """
     from shfs import bitmap
     from shfs.meta import read_bitmap
     with BlockDevice(image) as dev:

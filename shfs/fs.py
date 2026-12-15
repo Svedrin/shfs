@@ -1,16 +1,22 @@
-"""FileSystem: die ganze Dateisystem-Logik. Weiß nichts von FUSE und nichts von HTTP.
+"""FileSystem: all of the file system logic. It knows nothing about FUSE or HTTP.
 
-Regeln, die überall gelten:
+Several hosts write to the same LUN, and none of them can see what the others hold in
+RAM. The code in this module therefore follows a few rules everywhere:
 
-* Alles, was Journal, Bitmap oder Inode-Tabelle verändert, läuft unter dem Meta-Lock und
-  durch das Journal. Wer das Meta-Lock bekommt, ruft als Erstes ``journal.recover()``.
-* Wer Metadaten ändern will, liest sie vorher frisch von der Disk (unter dem Meta-Lock).
-* Daten-I/O braucht nur das Datei-Lock. Der Writer hält Größe und mtime im RAM und
-  schreibt sie bei fsync, release und jeder Allokation zurück.
-* Vor jedem Zugriff auf die LUN wird ``coord.check()`` aufgerufen (Fencing).
+* Every change to the journal, the bitmap or the inode table happens under the meta
+  lock and goes through the journal. Whoever acquires the meta lock first calls
+  journal.recover(), to finish a transaction that a crashed host may have left behind.
+* Before changing metadata, we read it fresh from disk while holding the meta lock.
+  A copy read earlier may already have been changed by another host.
+* Reading and writing file data only needs the file lock, not the meta lock. The
+  writer keeps the file size and mtime in RAM, and writes them to disk on fsync, on
+  release, and with every extent allocation.
+* Before every access to the LUN, we call coord.check(). If this host has lost its
+  etcd lease, another host may hold our locks by now, and we must stop writing.
 
-Locks gelten pro Host. Innerhalb eines Hosts teilen sich alle Handles einer Datei ein
-``OpenFile`` mit dem Inode im RAM; das etcd-Lock fällt beim letzten release.
+Locks belong to hosts, not to processes or file handles. All handles that this host
+has open for the same file share one OpenFile object, which holds the in-RAM inode.
+The etcd lock is released when the last of these handles is released.
 """
 
 from __future__ import annotations
@@ -48,7 +54,9 @@ class Stat:
     size: int
     mtime_ns: int
     ctime_ns: int
-    allocated: int  # belegte Bytes (Extents * 128 MiB), für st_blocks
+    # Bytes allocated on the LUN, which is the number of extents times 128 MiB.
+    # FUSE reports this as st_blocks, so that du shows how much space a thin file uses.
+    allocated: int
 
 
 @dataclass
@@ -61,7 +69,15 @@ class StatFs:
 
 @dataclass
 class OpenFile:
-    """Eine auf diesem Host geöffnete Datei. Hält das Datei-Lock in coord."""
+    """ A file that is open on this host, together with the file lock it holds.
+
+        `epoch` is the coordinator's lease epoch at the time the lock was acquired. If
+        the host loses its lease, the coordinator gets a new lease with a new epoch,
+        and every OpenFile from the old epoch refers to a lock that no longer exists.
+
+        `dirty` is set when the in-RAM inode differs from the one on disk, which is
+        usually because a write has made the file larger.
+    """
 
     ino: int
     inode: Inode
@@ -74,7 +90,7 @@ class OpenFile:
 def check_name(name: str) -> None:
     if not name or name in (".", "..") or "/" in name or "\0" in name:
         raise FsInvalid(f"ungültiger Dateiname {name!r}")
-    encode_name(name)  # wirft FsNameTooLong
+    encode_name(name)  # Raises FsNameTooLong if the name exceeds 255 bytes.
 
 
 class FileSystem:
@@ -84,17 +100,27 @@ class FileSystem:
         self.sb = read_superblock(dev)
         self.log = host_logger("fs", coord.host_id)
         self.journal = Journal(dev, self.sb, coord.host_id, check=coord.check)
-        # Ein Lock für alle Operationen dieses Hosts. Performance ist kein Ziel.
+        # FUSE calls us from several threads. A single lock for all operations of this
+        # host is the simplest way to keep _files and _handles consistent. Performance
+        # is not a goal of this project.
         self._lock = threading.RLock()
+        # Open files by inode number, and the same OpenFile objects by file handle.
         self._files: dict[int, OpenFile] = {}
         self._handles: dict[int, OpenFile] = {}
         self._next_fh = 1
-        self._name_hint: dict[str, int] = {}  # nur ein Hinweis, wird immer verifiziert
+        # Maps names to inode numbers, so that a lookup does not have to scan the
+        # whole inode table. Other hosts may rename or delete files at any time, so
+        # lookup() checks every hit against the inode on disk before using it.
+        self._name_hint: dict[str, int] = {}
 
-    # --- Lebenszyklus -------------------------------------------------------
+    # --- Mount and unmount ----------------------------------------------------
 
     def mount(self) -> None:
-        """Beim Mount einmal das Meta-Lock nehmen; das spielt ein liegengebliebenes Journal ein."""
+        """ Acquire the meta lock once, which replays a journal left behind by a crash.
+
+            Without this, the first host to mount after a crash would read the inode
+            table before the interrupted transaction has been checkpointed.
+        """
         with self._meta():
             pass
         self.log.info("gemountet: fs_uuid=%s, %d Extents", self.sb.fs_uuid, self.sb.total_extents)
@@ -104,13 +130,14 @@ class FileSystem:
             for fh in list(self._handles):
                 try:
                     self.release(fh)
-                except Exception as e:  # noqa: BLE001 - beim Unmount nur loggen
+                except Exception as e:  # noqa: BLE001 - one bad handle must not stop the unmount
                     self.log.warning("release fh=%d beim Unmount: %s", fh, e)
 
-    # --- Hilfen -------------------------------------------------------------
+    # --- Helpers --------------------------------------------------------------
 
     @contextmanager
     def _meta(self) -> Iterator[None]:
+        """ Hold the meta lock, after finishing any transaction a crashed host left behind. """
         with self.coord.meta_lock():
             self.journal.recover()
             yield
@@ -129,10 +156,13 @@ class FileSystem:
         return of
 
     def _current(self, ino: int) -> OpenFile | None:
-        """Offene Datei dieses Hosts, sofern ihre Locks noch gelten."""
+        """ Return this host's OpenFile for `ino`, if there is one and its lock is still valid. """
         of = self._files.get(ino)
         if of is not None and of.epoch != self.coord.epoch:
-            del self._files[ino]  # Lease verloren, die Locks gibt es nicht mehr
+            # The lock was acquired under a lease that has expired since. We forget the
+            # OpenFile, so the next open acquires a new lock. Handles that still point
+            # to the old OpenFile fail in _get(), because its epoch is outdated.
+            del self._files[ino]
             return None
         return of
 
@@ -145,25 +175,43 @@ class FileSystem:
         return fh
 
     def _fresh_inode(self, ino: int, generation: int) -> Inode:
-        """Inode frisch lesen und prüfen, dass er noch dieselbe Datei ist."""
+        """ Read inode `ino` from disk and make sure it still belongs to the same file.
+
+            Between looking up a name and acquiring the file lock, another host may
+            have deleted the file and created a new one in the same inode slot. Every
+            reuse of a slot increments its generation, so comparing the generation
+            tells us whether the slot still holds the file we looked up.
+        """
         inode = read_inode(self.dev, self.sb, ino)
         if not inode.used or inode.generation != generation:
             raise FsNotFound(f"ino {ino} gen {generation} gibt es nicht mehr")
         return inode
 
     def _bitmap_blocks(self, tx: Transaction, bits: bytearray, exts: list[int]) -> None:
-        """Die Bitmap-Blöcke, in denen ``exts`` liegen, in die Transaktion aufnehmen."""
+        """ Add the bitmap blocks that contain the bits for `exts` to the transaction. """
         for idx in sorted({bitmap_location(e)[0] for e in exts}):
             tx.write(self.sb.bitmap_start + idx, bytes(bits[idx * BLOCK_SIZE:(idx + 1) * BLOCK_SIZE]))
 
     def _drop_cache(self, inode: Inode) -> None:
+        """ Evict the file's extents from this host's page cache.
+
+            Data I/O goes through the page cache. If this host read the file earlier
+            and another host has written to it since, the cache holds outdated data.
+            Reader and writer locks never exist at the same time, so dropping the cache
+            whenever a host acquires a file lock is enough to never read stale data.
+        """
         for ext in inode.allocated_extents():
             self.dev.drop_cache(ext * EXTENT_SIZE, EXTENT_SIZE)
 
-    # --- Namensauflösung ----------------------------------------------------
+    # --- Name lookup ----------------------------------------------------------
 
     def lookup(self, name: str) -> Inode:
-        """Inode zu einem Namen, frisch von der Disk und ohne Lock (Momentaufnahme)."""
+        """ Find the inode for `name`, read from disk without any lock.
+
+            The result is a snapshot. Another host may rename or delete the file right
+            after we return. Callers that act on the file acquire the file lock and
+            then verify the inode with _fresh_inode().
+        """
         ino = self._name_hint.get(name)
         if ino is not None:
             inode = read_inode(self.dev, self.sb, ino)
@@ -192,7 +240,9 @@ class FileSystem:
         with self._lock:
             of = self._current(inode.ino)
             if of is not None and of.mode == "w" and of.inode.generation == inode.generation:
-                inode = of.inode  # der Writer kennt die aktuelle Größe
+                # This host is the writer, so its in-RAM inode has the current size.
+                # The inode on disk may be older until the next fsync or release.
+                inode = of.inode
         return Stat(ino=inode.ino, mode=inode.mode, uid=inode.uid, gid=inode.gid,
                     size=inode.size, mtime_ns=inode.mtime_ns, ctime_ns=inode.ctime_ns,
                     allocated=len(inode.allocated_extents()) * EXTENT_SIZE)
@@ -207,7 +257,7 @@ class FileSystem:
                       total_inodes=self.sb.inode_count,
                       free_inodes=self.sb.inode_count - files)
 
-    # --- create / open / release -----------------------------------------------
+    # --- create, open, release ------------------------------------------------
 
     def create(self, name: str, mode: int = 0o644, uid: int = 0, gid: int = 0) -> int:
         check_name(name)
@@ -229,8 +279,13 @@ class FileSystem:
                     tx.write(self._inode_block(new.ino), new.pack())
             self.log.info("create %r -> ino %d gen %d", name, new.ino, new.generation)
             self._name_hint[name] = new.ino
-            # Zwischen Meta-Lock und Writer-Lock kann ein anderer Host die Datei öffnen.
-            # Epoche vor dem Lock merken: ein Lock aus einer alten Lease darf nie neu aussehen.
+            # The file is visible to other hosts as soon as the transaction is checkpointed,
+            # but we only get the writer lock after releasing the meta lock. In between,
+            # another host may open the file, and then lock_file() raises EBUSY.
+            #
+            # We read the epoch before requesting the lock. If the lease is lost and
+            # replaced while lock_file() runs, the lock belongs to the old lease, and the
+            # OpenFile must carry the old epoch so that _get() rejects it.
             epoch = self.coord.epoch
             self.coord.lock_file(new.ino, "w")
             try:
@@ -246,19 +301,23 @@ class FileSystem:
         self.coord.check()
         found = self.lookup(name)
         with self._lock:
+            # If another handle on this host already holds a lock for the file, the new
+            # handle shares it. Locks belong to hosts, so there is nothing to ask etcd.
             of = self._current(found.ino)
             if of is not None:
                 if mode == "w" and of.mode == "r":
+                    # An upgrade would have to swap our reader key in etcd for a writer
+                    # key, without a moment in which another host could take the writer
+                    # lock in between. The spec does not offer upgrades, so we refuse.
                     raise FsBusy(f"{name}: kein Upgrade von Lesen auf Schreiben")
                 fh = self._new_handle(of)
                 if of.mode == "r":
                     self.coord.set_reader_count(of.ino, of.handles)
                 return fh
 
-            epoch = self.coord.epoch
+            epoch = self.coord.epoch  # Read before locking, see create().
             self.coord.lock_file(found.ino, mode)
             try:
-                # Die Datei kann inzwischen gelöscht und der Slot neu vergeben worden sein.
                 inode = self._fresh_inode(found.ino, found.generation)
             except Exception:
                 self.coord.unlock_file(found.ino, mode)
@@ -282,6 +341,10 @@ class FileSystem:
             if self._files.get(of.ino) is of:
                 del self._files[of.ino]
             if stale:
+                # Our lease has expired, so another host may be the writer by now. Writing
+                # our in-RAM inode would overwrite whatever that host has committed, so we
+                # drop it. Data written since the last fsync may then lie beyond the
+                # stored size.
                 self.log.warning("release ino %d: Lease verloren, Änderungen im RAM verworfen",
                                  of.ino)
                 return
@@ -291,6 +354,9 @@ class FileSystem:
                     if of.dirty:
                         self._commit_inode(of)
             finally:
+                # Release the lock even if the commit failed. Keeping it would block the
+                # file on all hosts until our lease expires, and the in-RAM changes are
+                # lost either way.
                 self.coord.unlock_file(of.ino, of.mode)
 
     def fsync(self, fh: int) -> None:
@@ -303,7 +369,13 @@ class FileSystem:
                 self._commit_inode(of)
 
     def _commit_inode(self, of: OpenFile) -> None:
-        """Größe/mtime aus dem RAM ins Journal. Die Daten sind vorher per fdatasync gesichert."""
+        """ Write the in-RAM inode, with its size and mtime, to disk through the journal.
+
+            Callers flush the file data first. This is the same ordering as ext4's
+            data=ordered mode: if the stored size covers some data, that data is on
+            disk. The other order could leave a file whose size includes blocks that
+            were never written, and those would read back as zeros or old garbage.
+        """
         with self._meta():
             self.coord.check(of.epoch)
             self._fresh_inode(of.ino, of.inode.generation)
@@ -326,9 +398,12 @@ class FileSystem:
                 n = min(end - pos, EXTENT_SIZE - within)
                 ext = inode.extent_map[idx]
                 if ext == 0:
-                    out += bytes(n)  # Loch
+                    out += bytes(n)  # A hole: no extent allocated yet, so it reads as zeros.
                 else:
                     chunk = self.dev.read_data(ext * EXTENT_SIZE + within, n)
+                    # pread returns fewer bytes only if the image file is shorter than its
+                    # extents, for instance after someone truncated it by hand. We treat
+                    # the missing bytes as zeros, like a hole.
                     out += chunk + bytes(n - len(chunk))
                 pos += n
             return bytes(out)
@@ -347,6 +422,10 @@ class FileSystem:
                 n = min(len(view) - done, EXTENT_SIZE - within)
                 if of.inode.extent_map[idx] == 0:
                     self._allocate_extent(of, idx)
+                # Check the lease right before every write. This is cheap, because it only
+                # compares timestamps, and it narrows the window in which a host that has
+                # lost its lease could still write. The spec section on lease loss and the
+                # fencing gap explains why it cannot close that window completely.
                 self.coord.check(of.epoch)
                 self.dev.write_data(of.inode.extent_map[idx] * EXTENT_SIZE + within,
                                     view[done:done + n])
@@ -359,7 +438,13 @@ class FileSystem:
             return done
 
     def _allocate_extent(self, of: OpenFile, idx: int) -> None:
-        """Thin Provisioning: den ersten freien Extent für extent_map[idx] belegen."""
+        """ Allocate the first free extent on the LUN as extent `idx` of the file.
+
+            This is where thin provisioning happens. Files start out without any
+            extents, and every 128 MiB region gets its extent when it is first written.
+            Since that happens only once per 128 MiB of data, it is fine to do it under
+            the single global meta lock.
+        """
         with self._meta():
             self.coord.check(of.epoch)
             bits = read_bitmap(self.dev, self.sb)
@@ -367,10 +452,14 @@ class FileSystem:
             if ext is None:
                 raise FsNoSpace("keine freien Extents")
             self._fresh_inode(of.ino, of.inode.generation)
-            # Nullen vor dem Commit: Ein Crash davor kostet nur Arbeit, sonst sähe die VM
-            # alte Daten einer gelöschten Datei.
+            # The extent may contain data of a deleted file. A VM reading the parts it has
+            # not written yet would see that data, so we zero the extent first. This
+            # happens before the commit: if we crash after zeroing but before committing,
+            # the extent is still free, and we only wasted the time it took to zero it.
             self.dev.zero_extent(ext)
-            # data=ordered: Daten, zu denen die gespeicherte Größe passt, sind auf der Disk.
+            # The inode we commit below carries the current size. Flush the data written
+            # so far, so that the stored size never covers data that is not on disk.
+            # See _commit_inode() for why the order matters.
             self.dev.flush()
             bitmap.set(bits, ext)
             of.inode.extent_map[idx] = ext
@@ -380,16 +469,28 @@ class FileSystem:
                     self._bitmap_blocks(tx, bits, [ext])
                     tx.write(self._inode_block(of.ino), of.inode.pack())
             except BaseException:
+                # The transaction did not happen, so the extent is still free on disk.
+                # Undo the change to the in-RAM extent map as well, or we would write
+                # to an extent that another host may allocate next.
                 of.inode.extent_map[idx] = 0
                 raise
+            # The committed inode includes the size and mtime from RAM, so it is clean.
             of.dirty = False
         self.log.info("allocate ino %d [%d] -> extent %d", of.ino, idx, ext)
 
-    # --- Operationen mit Writer-Lock über einen Namen -------------------------
+    # --- Operations that need the writer lock, called by name ----------------
 
     @contextmanager
     def _writer(self, name: str, fh: int | None = None) -> Iterator[OpenFile]:
-        """OpenFile mit Writer-Lock: ein offenes Handle dieses Hosts oder ein temporäres Lock."""
+        """ Provide an OpenFile that holds the writer lock for the file.
+
+            truncate, chmod and friends can be called on a file that this host has
+            open for writing, or on a file that nobody has open. In the first case, we
+            use the existing OpenFile, so the change goes into the same in-RAM inode as
+            the writes. In the second case, we acquire the writer lock for the duration
+            of the `with` block, commit the inode if it was changed, and release the
+            lock again.
+        """
         if fh is not None:
             of = self._get(fh)
             if of.mode != "w":
@@ -424,17 +525,22 @@ class FileSystem:
             inode = of.inode
             old = inode.size
             if size < old:
-                # Rest des letzten, angeschnittenen Extents nullen, sonst tauchen die alten
-                # Daten beim nächsten Vergrößern wieder auf.
+                # The last extent that remains may have data past the new end of the
+                # file. We zero it, because if the file grows again later, the region
+                # between the old and new end has to read as zeros, not as the old data.
                 idx, within = divmod(size, EXTENT_SIZE)
                 if within and inode.extent_map[idx]:
                     n = min(old, (idx + 1) * EXTENT_SIZE) - size
                     self.dev.zero_range(inode.extent_map[idx] * EXTENT_SIZE + within, n)
                 self.dev.flush()
+                # Extents from this index onwards lie completely beyond the new size.
+                # -(-a // b) rounds the division up.
                 first_free = -(-size // EXTENT_SIZE)
                 freed = [(i, e) for i, e in enumerate(inode.extent_map) if e and i >= first_free]
             else:
                 freed = []
+            # Growing the file only changes the size. The file stays sparse, and the new
+            # region reads as zeros until it is written.
             inode.size = size
             inode.mtime_ns = inode.ctime_ns = self._now()
             of.dirty = True
@@ -458,6 +564,8 @@ class FileSystem:
             inode = of.inode
             if mode is not None:
                 inode.mode = stat_mod.S_IFREG | (mode & 0o7777)
+            # chown(2) passes -1 for an ID that should not change. Depending on the FUSE
+            # binding, it arrives as -1 or as the unsigned 32 bit value 0xFFFFFFFF.
             if uid is not None and uid not in (-1, 0xFFFFFFFF):
                 inode.uid = uid
             if gid is not None and gid not in (-1, 0xFFFFFFFF):
@@ -470,9 +578,14 @@ class FileSystem:
     def unlink(self, name: str) -> None:
         found = self.lookup(name)
         with self._lock:
+            # Deleting an open file would free extents that a handle still writes to.
+            # POSIX would keep the file around until the last close, but there is no
+            # way to do that across hosts, so we refuse with EBUSY instead. Open handles
+            # on this host share our lock, so lock_file() would not catch them.
             if self._current(found.ino) is not None:
                 raise FsBusy(f"{name} ist auf diesem Host geöffnet")
-            self.coord.lock_file(found.ino, "w")  # EBUSY, falls irgendwo offen
+            # The writer lock fails with EBUSY if any other host has the file open.
+            self.coord.lock_file(found.ino, "w")
             try:
                 with self._meta():
                     inode = self._fresh_inode(found.ino, found.generation)
@@ -482,7 +595,9 @@ class FileSystem:
                         if not bitmap.test(bits, e):
                             self.log.warning("unlink %r: extent %d war nicht belegt", name, e)
                         bitmap.clear(bits, e)
-                    # Slot freigeben, generation bleibt für die nächste Vergabe stehen.
+                    # Clear the slot, but keep its generation. The next create() that uses
+                    # this slot increments it, which lets _fresh_inode() tell the new file
+                    # apart from the deleted one.
                     empty = Inode(ino=inode.ino, generation=inode.generation,
                                   ctime_ns=self._now())
                     with self.journal.transaction() as tx:
@@ -499,13 +614,18 @@ class FileSystem:
             return
         found = self.lookup(old)
         with self._lock:
+            # Like unlink(), rename() holds the writer lock only while it runs. Open
+            # handles on this host share that lock, so we check for them separately.
             if self._current(found.ino) is not None:
                 raise FsBusy(f"{old} ist auf diesem Host geöffnet")
             self.coord.lock_file(found.ino, "w")
             try:
                 with self._meta():
                     if any(i.name == new for i in scan_inodes(self.dev, self.sb)):
-                        raise FsExists(new)  # Ersetzen gibt es vorerst nicht
+                        # POSIX rename replaces an existing target. That would mean
+                        # deleting the target in the same transaction, which the spec
+                        # leaves for later.
+                        raise FsExists(new)
                     inode = self._fresh_inode(found.ino, found.generation)
                     inode.name = new
                     inode.ctime_ns = self._now()

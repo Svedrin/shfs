@@ -1,13 +1,16 @@
 #!/bin/bash
-# Milestone 7 im Kleinen: Lease-Verlust eines Hosts.
+# Milestone 7 on a single machine: one host loses its connection to etcd.
 #
-# Zwei Container (host-a, host-b) mounten dasselbe Image aus einem gemeinsamen Volume.
-# host-a schreibt laufend in vm.raw. Dann wird host-a per "docker network disconnect" von
-# etcd abgeschnitten (statt iptables). Erwartet:
-#   * host-a fencet sich nach ~7 s selbst, seine Writes liefern EIO
-#   * host-b kann vm.raw nach Ablauf der Lease (~10 s) schreibend öffnen
-#   * nach dem Wiederverbinden registriert sich host-a neu, das alte Handle bleibt tot
-#   * fsck bleibt sauber
+# Two containers, host-a and host-b, mount the same image from a shared volume. host-a
+# keeps writing to vm.raw. Then we cut host-a off from etcd with "docker network
+# disconnect", which takes the place of the iptables rule from the spec. We expect:
+#
+#   * host-a fences itself within 7 seconds of its last keepalive, and its writes fail
+#     with EIO.
+#   * host-b can open vm.raw for writing once host-a's lease has expired, which takes
+#     at most 10 seconds.
+#   * After reconnecting, host-a gets a new lease. Its old handle stays unusable.
+#   * fsck reports a clean file system.
 set -u
 cd "$(dirname "$0")/.."
 FAILS=0
@@ -15,7 +18,7 @@ ok()   { echo "  ok    $*"; }
 fail() { echo "  FAIL  $*"; FAILS=$((FAILS + 1)); }
 step() { echo; echo "== $*"; }
 
-lab/run-integration.sh true >/dev/null   # baut das Image, startet etcd
+lab/run-integration.sh true >/dev/null   # Builds the image and starts etcd.
 ETCD=http://shfs-etcd:2379
 docker rm -f host-a host-b >/dev/null 2>&1
 docker volume rm shfs-lun >/dev/null 2>&1

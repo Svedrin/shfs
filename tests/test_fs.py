@@ -1,4 +1,8 @@
-"""Milestone 2: ein Host (und zwei simulierte Hosts) mit LocalCoordinator, ohne FUSE."""
+"""Milestone 2: the file system core with LocalCoordinator, without FUSE.
+
+Most tests use a single host. The tests at the end simulate two hosts by giving two
+FileSystem instances LocalCoordinators that share one lock table.
+"""
 
 from __future__ import annotations
 
@@ -57,7 +61,7 @@ def assert_clean(image: str) -> None:
 def test_create_write_read(fs, image):
     fh = fs.create("vm01.raw")
     assert fs.write(fh, 0, b"hello") == 5
-    assert fs.read(fh, 0, 100) == b"hello"  # Short Read hinter size
+    assert fs.read(fh, 0, 100) == b"hello"  # Reading past the end of the file returns fewer bytes.
     fs.release(fh)
     assert fs.listdir() == ["vm01.raw"]
     st = fs.getattr("vm01.raw")
@@ -80,7 +84,7 @@ def test_create_existing_and_bad_names(fs):
 
 
 def test_thin_one_gib_uses_eight_extents_and_holes_read_zero(fs, image):
-    """Fertig-Kriterium Milestone 2."""
+    """ The acceptance test of milestone 2. """
     fh = fs.create("big.raw")
     chunk = os.urandom(4 * MiB)
     for off in range(0, 1024 * MiB, len(chunk)):
@@ -89,7 +93,7 @@ def test_thin_one_gib_uses_eight_extents_and_holes_read_zero(fs, image):
     assert len(used_extents(fs)) == 8
     assert fs.getattr("big.raw").size == 1024 * MiB
 
-    # Loch: Datei auf 2 GiB vergrößern, hinten ein Byte schreiben.
+    # Make a hole by writing one byte at the end of a 2 GiB file.
     fh = fs.open("big.raw", os.O_RDWR)
     fs.write(fh, 2048 * MiB - 1, b"x")
     assert len(used_extents(fs)) == 9
@@ -119,7 +123,8 @@ def test_unlink_frees_extents_and_reuses_slot(fs, image):
     fs.unlink("a")
     assert used_extents(fs) == []
     assert fs.listdir() == []
-    # Gleicher Slot, generation + 1, und alte Daten sind weg (Extent wurde genullt).
+    # The new file gets the same slot with the next generation, and it cannot read the
+    # old data, because the extent was zeroed before it was handed out again.
     fh = fs.create("b")
     inode = fs.lookup("b")
     assert inode.generation == gen + 1
@@ -139,7 +144,7 @@ def test_unlink_busy_when_open(fs):
 
 def test_truncate_grow_and_shrink(fs, image):
     fh = fs.create("t")
-    fs.truncate("t", 10 * 2**30, fh=fh)  # sparse vergrößern
+    fs.truncate("t", 10 * 2**30, fh=fh)  # Grow without allocating extents.
     assert used_extents(fs) == []
     fs.write(fh, 0, b"a" * 100)
     fs.write(fh, 2 * EXTENT_SIZE, b"b" * 100)
@@ -147,11 +152,11 @@ def test_truncate_grow_and_shrink(fs, image):
     fs.truncate("t", 50, fh=fh)
     assert len(used_extents(fs)) == 1
     fs.truncate("t", 200, fh=fh)
-    # Was hinter der alten Größe lag, kommt nicht wieder.
+    # Data that was cut off by shrinking does not come back when the file grows.
     assert fs.read(fh, 0, 200) == b"a" * 50 + bytes(150)
     fs.release(fh)
     assert fs.getattr("t").size == 200
-    # truncate über den Namen holt sich ein temporäres Writer-Lock.
+    # Truncating by name, without an open handle, takes the writer lock for the call.
     fs.truncate("t", 0)
     assert used_extents(fs) == []
     assert fs.getattr("t").size == 0
@@ -172,7 +177,7 @@ def test_read_only_handle_cannot_write(fs):
     fh = fs.open("a", os.O_RDONLY)
     with pytest.raises(FsBadHandle):
         fs.write(fh, 0, b"x")
-    with pytest.raises(FsBusy):  # kein Upgrade
+    with pytest.raises(FsBusy):  # There is no upgrade from reader to writer.
         fs.open("a", os.O_RDWR)
     fs.release(fh)
 
@@ -199,7 +204,7 @@ def test_no_space(tmp_path):
     from shfs.mkfs import mkfs
     path = str(tmp_path / "small.img")
     with open(path, "wb") as f:
-        os.ftruncate(f.fileno(), 3 * EXTENT_SIZE)  # 2 Daten-Extents
+        os.ftruncate(f.fileno(), 3 * EXTENT_SIZE)  # Two data extents.
     mkfs(path)
     with BlockDevice(path) as dev:
         fs = FileSystem(dev, LocalCoordinator())
@@ -213,7 +218,7 @@ def test_no_space(tmp_path):
     assert_clean(path)
 
 
-# --- zwei simulierte Hosts -----------------------------------------------------
+# --- Two simulated hosts --------------------------------------------------------
 
 
 def test_two_hosts_reader_writer_rules(mkhost):
@@ -224,7 +229,7 @@ def test_two_hosts_reader_writer_rules(mkhost):
         b.open("vm.raw", os.O_RDONLY)
     with pytest.raises(FsBusy):
         b.open("vm.raw", os.O_RDWR)
-    # ls auf B sieht die Datei, die Größe evtl. älter
+    # B can list the file, although the size it sees may be outdated.
     assert b.listdir() == ["vm.raw"]
     a.release(fh)
 
@@ -232,7 +237,7 @@ def test_two_hosts_reader_writer_rules(mkhost):
     r2 = b.open("vm.raw")
     assert b.read(r2, 0, 6) == b"from a"
     with pytest.raises(FsBusy):
-        b.open("vm.raw", os.O_WRONLY)  # Reader auf A
+        b.open("vm.raw", os.O_WRONLY)  # A holds a reader lock.
     with pytest.raises(FsBusy):
         b.unlink("vm.raw")
     a.release(r1)
@@ -270,10 +275,10 @@ def test_fencing_makes_handles_unusable(mkhost):
         a.read(fh, 0, 1)
     with pytest.raises(FsIO):
         a.open("vm.raw")
-    # Der andere Host übernimmt das Image.
+    # The other host can take over the image.
     w = b.open("vm.raw", os.O_RDWR)
     b.release(w)
-    # Nach dem Neu-Registrieren bleiben alte Handles tot, neue open() gehen wieder.
+    # After getting a new lease, old handles stay unusable, but new opens work.
     a.coord.reregister()
     with pytest.raises(FsIO):
         a.read(fh, 0, 1)

@@ -1,6 +1,7 @@
-"""Milestone 5 ohne FUSE: EtcdCoordinator gegen einen echten etcd.
+"""Milestone 5 without FUSE: EtcdCoordinator against a real etcd.
 
-Läuft nur, wenn SHFS_TEST_ETCD gesetzt ist, z. B. per ``lab/run-integration.sh pytest``.
+These tests only run if SHFS_TEST_ETCD is set, for instance through
+lab/run-integration.sh pytest.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ pytestmark = pytest.mark.skipif(not ETCD, reason="SHFS_TEST_ETCD nicht gesetzt")
 
 @pytest.fixture
 def fs_uuid() -> str:
-    return str(uuid.uuid4())  # eigener Präfix pro Test
+    return str(uuid.uuid4())  # A key prefix of its own for every test.
 
 
 @pytest.fixture
@@ -85,8 +86,8 @@ def test_file_lock_rules(coords, fs_uuid):
     a.lock_file(1, "r")
     b.lock_file(1, "r")
     with pytest.raises(FsBusy):
-        a.lock_file(1, "w")  # Reader auf b
-    assert "files/1/writer" not in keys(fs_uuid)  # wieder gelöscht
+        a.lock_file(1, "w")  # b holds a reader lock.
+    assert "files/1/writer" not in keys(fs_uuid)  # The failed writer removed its key again.
     a.unlock_file(1, "r")
     b.unlock_file(1, "r")
     b.lock_file(1, "w")
@@ -102,7 +103,7 @@ def test_file_lock_rules(coords, fs_uuid):
 def test_unlock_does_not_delete_foreign_key(coords, fs_uuid):
     a, b = coords("a"), coords("b")
     a.lock_file(5, "w")
-    a._revs.clear()  # a "vergisst" sein Lock, z. B. nach einer neuen Epoche
+    a._revs.clear()  # a forgets its lock, as it does after getting a new lease.
     a.unlock_file(5, "w")
     assert keys(fs_uuid)["files/5/writer"] == "a"
     with pytest.raises(FsBusy):
@@ -136,7 +137,7 @@ def test_self_fencing_and_reregister(coords, fs_uuid):
     epoch = a.epoch
     a.lock_file(3, "w")
     good = a.etcd.endpoint
-    a.etcd.endpoint = "http://127.0.0.1:9"  # etcd "weggesperrt"
+    a.etcd.endpoint = "http://127.0.0.1:9"  # Nothing listens there, so etcd is unreachable.
     t0 = time.monotonic()
     while not a.is_fenced():
         assert time.monotonic() - t0 < 5
@@ -152,7 +153,7 @@ def test_self_fencing_and_reregister(coords, fs_uuid):
         time.sleep(0.1)
     assert a.epoch == epoch + 1
     with pytest.raises(FsIO):
-        a.check(epoch)  # alte Handles bleiben tot
+        a.check(epoch)  # Handles from the old lease stay unusable.
     a.check(a.epoch)
 
 

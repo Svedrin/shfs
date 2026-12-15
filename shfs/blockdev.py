@@ -1,12 +1,18 @@
-"""Zugriff auf die LUN (Blockdevice oder Image-Datei).
+"""Access to the LUN, which is either a block device or an image file.
 
-Zwei Dateideskriptoren auf dasselbe Device:
+Every host has its own page cache, and the kernel has no idea that other hosts write
+to the same device. If host A cached a block and host B overwrote it on disk, A would
+keep reading its old copy. To avoid that, we open the device twice:
 
-* Metadaten über ``O_DIRECT`` am Page Cache vorbei, mit ausgerichteten Puffern
-  (``mmap.mmap(-1, n)`` liefert seitenausgerichteten Speicher). Andere Hosts schreiben
-  dieselben Blöcke, ein lokaler Cache wäre sofort veraltet.
-* Daten gepuffert. Kohärenz kommt über ``drop_cache`` beim open und ``flush`` beim
-  release, weil Reader und Writer einer Datei nie gleichzeitig existieren.
+* Metadata goes through a file descriptor opened with O_DIRECT, which bypasses the page
+  cache. Every read of a metadata block goes to the disk and sees what other hosts have
+  written. O_DIRECT requires buffers aligned to the block size. An anonymous
+  mmap.mmap(-1, n) is aligned to a page boundary, which satisfies that.
+* Data goes through a second, normal file descriptor, because FUSE hands us arbitrary
+  offsets and lengths that O_DIRECT would not accept. The page cache is safe here as
+  long as we drop the cached pages of a file when a host opens it, and flush the dirty
+  pages when the writer releases it. Reader and writer locks never exist at the same
+  time, so no host can cache a file while another host writes to it.
 """
 
 from __future__ import annotations
@@ -50,8 +56,9 @@ class BlockDevice:
         try:
             self.fd_meta = os.open(path, flags | os.O_DIRECT)
         except OSError as e:
-            # tmpfs & Co. können kein O_DIRECT. Für Tests auf einem einzelnen Rechner geht
-            # es auch ohne, weil dort alle "Hosts" denselben Page Cache sehen.
+            # Some file systems, tmpfs for instance, do not support O_DIRECT. For tests on
+            # a single machine, we can do without it, because all simulated hosts share
+            # the same page cache and therefore never see stale data.
             if e.errno != errno.EINVAL:
                 raise
             log.warning("%s: O_DIRECT nicht unterstützt, Metadaten laufen gepuffert", path)
@@ -79,7 +86,7 @@ class BlockDevice:
     def __exit__(self, *exc) -> None:
         self.close()
 
-    # --- Metadaten (O_DIRECT, 4-KiB-Blöcke) -------------------------------
+    # --- Metadata, through O_DIRECT, in 4 KiB blocks ------------------------
 
     def read_blocks(self, start: int, count: int) -> bytes:
         buf = mmap.mmap(-1, count * BLOCK_SIZE)
@@ -110,10 +117,15 @@ class BlockDevice:
             buf.close()
 
     def sync_meta(self) -> None:
-        """O_DIRECT umgeht den Page Cache, aber nicht den Schreibcache des Geräts."""
+        """ Make metadata writes durable.
+
+            O_DIRECT bypasses the page cache, but the device may still keep the data in
+            its own write cache. fsync tells the device to write that cache to stable
+            storage. The journal depends on this to get its writes to disk in order.
+        """
         os.fsync(self.fd_meta)
 
-    # --- Daten (gepuffert) -------------------------------------------------
+    # --- Data, through the page cache ----------------------------------------
 
     def read_data(self, offset: int, length: int) -> bytes:
         return os.pread(self.fd_data, length, offset)
@@ -132,7 +144,7 @@ class BlockDevice:
         os.posix_fadvise(self.fd_data, offset, length, os.POSIX_FADV_DONTNEED)
 
     def zero_range(self, offset: int, length: int) -> None:
-        """Beliebigen Datenbereich nullen (z. B. das Ende eines Extents beim Verkleinern)."""
+        """ Write zeros over a range of data, such as the end of an extent when a file shrinks. """
         zeros = bytes(min(length, 1024 * 1024))
         end = offset + length
         while offset < end:
@@ -141,10 +153,15 @@ class BlockDevice:
             offset += n
 
     def zero_extent(self, ext: int) -> None:
-        """Extent auf der LUN nullen, bevor er einer Datei gehört.
+        """ Zero extent `ext` on the LUN, before it gets assigned to a file.
 
-        Blockdevice: BLKZEROOUT. Image-Datei: Loch stanzen (bleibt sparse), ersatzweise
-        FALLOC_FL_ZERO_RANGE, im Notfall echte Nullen schreiben.
+            On a block device, the BLKZEROOUT ioctl lets the device zero the range, which
+            avoids sending 128 MiB of zeros over iSCSI. On an image file, we punch a hole
+            instead, so the image stays sparse. If the file system does not support
+            that, we try FALLOC_FL_ZERO_RANGE, and as a last resort we write zeros.
+
+            Afterwards, we drop the extent from the page cache, because the cache may
+            still hold the data that was there before.
         """
         off = ext * EXTENT_SIZE
         if self.is_blockdev:

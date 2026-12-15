@@ -21,4 +21,8 @@ Projektverzeichnis.
 - Locks nur als Context-Manager; Metadaten-Änderungen nur unter dem Meta-Lock und durch
   das Journal, vorher frisch von der Disk lesen.
 - Jede Lock-, Journal- und Allokationsaktion auf INFO mit Host-ID loggen (`host_logger`).
-- Kommentare und Log-Meldungen auf Deutsch.
+- Comments and docstrings are in English. Log messages and CLI output are still German.
+- Comments explain why: which failure case a step guards against, what would break
+  without it, what another host may do in between. Docstrings use the style
+  `""" Summary.` with the body indented to match. Plain words, whole sentences, no
+  dashes or parentheses as asides.

@@ -1,4 +1,4 @@
-"""mkfs: legt ein leeres SHFS an. Schreibt Superblock, Journal-Header, Bitmap und Inode-Tabelle."""
+"""mkfs: create an empty SHFS by writing the superblock, journal header, bitmap and inode table."""
 
 from __future__ import annotations
 
@@ -24,9 +24,17 @@ def parse_size(text: str) -> int:
 
 
 def build_bitmap(total_extents: int) -> bytes:
-    """Bit 0 (Metadaten-Extent) und alle Bits jenseits von total_extents sind gesetzt."""
+    """ Build an empty bitmap for a LUN with `total_extents` extents.
+
+        Bit 0 is set because extent 0 holds the metadata. All bits beyond total_extents
+        are set as well, because those extents do not exist on this LUN. That way,
+        find_free() never returns them, and no code has to check against total_extents.
+    """
     bits = bytearray(BITMAP_BLOCKS * BLOCK_SIZE)
     bitmap.set(bits, 0)
+    # total_extents rarely is a multiple of 8. The byte that holds the last existing
+    # extent gets its remaining bits set one at a time, and every byte after it is
+    # filled with 0xFF.
     first_full_byte = -(-total_extents // 8)
     for i in range(total_extents, first_full_byte * 8):
         bitmap.set(bits, i)
@@ -45,12 +53,14 @@ def mkfs(path: str, *, fs_uuid: uuid.UUID | None = None) -> Superblock:
 
         dev.write_block(JOURNAL_START, JournalHeader(seq=1).pack())
         dev.write_blocks(sb.bitmap_start, build_bitmap(total))
-        # Inode-Tabelle nullen: ein leerer Block ist ein nie benutzter Slot.
+        # Zero the inode table. Inode.unpack() treats a zeroed block as a free slot.
         chunk = 256
         for start in range(0, INODE_COUNT, chunk):
             dev.write_blocks(INODE_START + start, bytes(chunk * BLOCK_SIZE))
         dev.sync_meta()
-        # Superblock zuletzt: erst wenn er gültig ist, ist das Dateisystem mountbar.
+        # Write the superblock last. Without a valid superblock, mount refuses to touch
+        # the device, so a crash during mkfs cannot leave a half-built file system that
+        # looks usable.
         dev.write_block(0, sb.pack())
         dev.sync_meta()
     return sb
@@ -68,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"angeben, z. B.: shfs mkfs {args.device} --size 10G")
     if args.size:
         size = parse_size(args.size)
+        # Opening in append mode creates the file if needed and never truncates it on
+        # open. ftruncate then sets the size, which leaves the file sparse.
         with open(args.device, "ab") as f:
             os.ftruncate(f.fileno(), size)
     sb = mkfs(args.device, fs_uuid=args.uuid)

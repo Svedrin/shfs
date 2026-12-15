@@ -88,7 +88,7 @@ def test_mkfs_layout(image):
         bits = read_bitmap(dev, sb)
         assert bitmap.test(bits, 0)
         assert list(bitmap.iter_set(bits, 0, 80)) == [0]
-        # Bits jenseits von total_extents sind gesetzt, damit sie nie vergeben werden.
+        # Bits beyond total_extents are set, so that they are never allocated.
         assert all(bitmap.test(bits, i) for i in range(80, len(bits) * 8))
         assert list(scan_inodes(dev, sb)) == []
         hdr = JournalHeader.unpack(dev.read_block(sb.journal_start))

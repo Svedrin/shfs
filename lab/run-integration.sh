@@ -1,10 +1,11 @@
 #!/bin/bash
-# Baut die Testumgebung und führt lab/integration.sh (oder den übergebenen Befehl) in einem
-# Container aus. Die etcd-URL steht dort in $SHFS_TEST_ETCD, z. B.:
+# Builds the test image and runs lab/integration.sh, or the given command, in a
+# container. The container finds the etcd URL in $SHFS_TEST_ETCD. Examples:
 #
-#   lab/run-integration.sh                 # FUSE-Integrationstest, zwei Daemons
-#   lab/run-integration.sh pytest -q       # alle Unit-Tests inkl. etcd
-# etcd läuft in einem eigenen Container im Docker-Netz shfs-net.
+#   lab/run-integration.sh                 # FUSE integration test with two daemons
+#   lab/run-integration.sh pytest -q       # all unit tests, including the etcd tests
+#
+# etcd runs in a container of its own, on the Docker network shfs-net.
 set -eu
 cd "$(dirname "$0")/.."
 ETCD_IMAGE=${ETCD_IMAGE:-gcr.io/etcd-development/etcd:v3.5.17}
@@ -18,7 +19,8 @@ if ! docker ps --format '{{.Names}}' | grep -qx shfs-etcd; then
 fi
 docker build -q -t shfs-lab -f lab/Dockerfile . >/dev/null
 
-# FUSE im Container: /dev/fuse durchreichen, SYS_ADMIN für mount(2).
+# FUSE inside a container needs the /dev/fuse device, and the SYS_ADMIN capability
+# for the mount system call. AppArmor's default Docker profile blocks mount as well.
 exec docker run --rm --network shfs-net \
     --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined \
     -e SHFS_TEST_ETCD=http://shfs-etcd:2379 \

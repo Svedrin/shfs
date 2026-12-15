@@ -1,10 +1,10 @@
 #!/bin/bash
-# Integrationstest für Milestone 4 und 5: zwei Daemons auf einem Rechner simulieren zwei Hosts.
+# Integration test for milestones 4 and 5. Two daemons on one machine simulate two hosts.
 #
-#   lab/integration.sh [etcd-url]      (Standard: $SHFS_TEST_ETCD)
+#   lab/integration.sh [etcd-url]      # defaults to $SHFS_TEST_ETCD
 #
-# Braucht FUSE (z. B. im Container mit --device /dev/fuse --cap-add SYS_ADMIN), qemu-img
-# und einen erreichbaren etcd. Siehe lab/run-integration.sh.
+# Needs FUSE, qemu-img and a reachable etcd. lab/run-integration.sh provides all three
+# in a container.
 set -u
 ETCD=${1:-${SHFS_TEST_ETCD:?etcd-URL fehlt}}
 WORK=${WORK:-/tmp/shfs-it}
@@ -20,7 +20,8 @@ ok()   { echo "  ok    $*"; }
 fail() { echo "  FAIL  $*"; FAILS=$((FAILS + 1)); }
 step() { echo; echo "== $*"; }
 check() { local what=$1; shift; if "$@"; then ok "$what"; else fail "$what"; fi; }
-# expect_err <errno-Text> <Beschreibung> <Befehl...>
+# expect_err <error text> <description> <command...>
+# Passes if the command fails and its output contains the error text.
 expect_err() {
     local want=$1 what=$2; shift 2
     local out; out=$("$@" 2>&1)
@@ -39,9 +40,10 @@ stop_daemon() {  # stop_daemon <mnt>
     fusermount3 -u "$1" 2>/dev/null || fusermount3 -uz "$1"
 }
 
-# FUSE schickt RELEASE asynchron: close() kehrt zurück, bevor der Daemon das Lock freigibt.
-# Ein open direkt danach auf einem anderen Host kann deshalb kurz EBUSY sehen.
-open_fd() {  # open_fd <fd> <redirect> <file>, wiederholt bis zu 2 s
+# The kernel sends FUSE's release request asynchronously. close() returns before the
+# daemon has released the lock, so an open on another host right afterwards may still
+# get EBUSY for a moment. open_fd retries to cover that gap.
+open_fd() {  # open_fd <fd> <redirect> <file>, retries for up to 2 seconds
     for _ in $(seq 20); do
         eval "exec $1$2\"\$3\"" 2>/dev/null && return 0
         sleep 0.1
@@ -86,7 +88,7 @@ except OSError:
 sys.exit(1)"
 
 step "Milestone 5: Reader/Writer-Locks über etcd"
-open_fd 3 ">>" "$A/vm02.raw"   # A hält die Datei schreibend offen
+open_fd 3 ">>" "$A/vm02.raw"   # A keeps the file open for writing.
 etcd_keys "$PREFIX" | grep -q "files/1/writer host-a" && ok "etcd: files/1/writer = host-a" \
     || fail "etcd: writer-Key fehlt"
 expect_err "busy" "zweites schreibendes open auf B" bash -c "echo x >> '$B/vm02.raw'"
@@ -94,7 +96,7 @@ expect_err "busy" "lesendes open auf B, während A schreibt" cat "$B/vm02.raw"
 expect_err "busy" "rm auf B, während A schreibt" rm "$B/vm02.raw"
 exec 3>&-
 
-open_fd 3 "<" "$A/vm02.raw"    # zwei Reader
+open_fd 3 "<" "$A/vm02.raw"    # Two readers.
 open_fd 4 "<" "$B/vm02.raw"
 check "zwei lesende opens auf A und B" cmp -s "$WORK/payload" "$B/vm02.raw"
 etcd_keys "$PREFIX" | grep -q "files/1/readers/host-a" && \

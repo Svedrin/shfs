@@ -1,6 +1,7 @@
-"""FUSE-Callbacks (mfusepy) -> FileSystem. Übersetzt Pfade in Namen und Exceptions in errno.
+"""Glue between the mfusepy callbacks and FileSystem.
 
-Flacher Namespace: "/" ist das einzige Verzeichnis, alles darunter sind Dateien.
+It turns paths into file names and FsError exceptions into errno values. The namespace
+is flat: "/" is the only directory, and every other path names a file in it.
 """
 
 from __future__ import annotations
@@ -23,7 +24,11 @@ log = logging.getLogger("shfs.fuse")
 
 
 def translate_errors(func):
-    """FsError -> FuseOSError(errno). Alles Unerwartete wird geloggt und zu EIO."""
+    """ Turn an FsError into a FuseOSError with the same errno.
+
+        Any other exception is a bug. We log it with its traceback and return EIO, so
+        that the calling process gets an error instead of the FUSE thread dying.
+    """
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
@@ -54,10 +59,10 @@ class ShfsOperations(fuse.Operations):
     def _name(path: str) -> str:
         name = path.lstrip("/")
         if not name or "/" in name:
-            raise FsNotFound(path)  # es gibt keine Unterverzeichnisse
+            raise FsNotFound(path)  # There are no subdirectories.
         return name
 
-    # --- Attribute ---------------------------------------------------------
+    # --- Attributes ------------------------------------------------------------
 
     @translate_errors
     def getattr(self, path: str, fh: int | None = None) -> dict[str, Any]:
@@ -66,6 +71,8 @@ class ShfsOperations(fuse.Operations):
                     "st_ctime": self.mount_ns, "st_atime": self.mount_ns}
         st = self.fs.getattr(self._name(path))
         return {
+            # SHFS numbers inodes from 0, but many tools treat inode number 0 as "no
+            # file", and readdir skips such entries. Adding 1 keeps the numbers unique.
             "st_ino": st.ino + 1, "st_mode": st.mode, "st_nlink": 1,
             "st_uid": st.uid, "st_gid": st.gid, "st_size": st.size,
             "st_mtime": st.mtime_ns, "st_ctime": st.ctime_ns, "st_atime": st.mtime_ns,
@@ -106,7 +113,7 @@ class ShfsOperations(fuse.Operations):
         self.fs.setattr(self._name(path), mtime_ns=mtime)
         return 0
 
-    # --- Dateien -----------------------------------------------------------
+    # --- Files -----------------------------------------------------------------
 
     @translate_errors
     def create(self, path: str, mode: int, flags: int = os.O_RDWR) -> int:
@@ -117,6 +124,9 @@ class ShfsOperations(fuse.Operations):
     def open(self, path: str, flags: int) -> int:
         name = self._name(path)
         fh = self.fs.open(name, flags)
+        # If libfuse enables the atomic_o_trunc capability, the kernel passes O_TRUNC to
+        # open and expects us to truncate. Otherwise it strips the flag and sends a
+        # separate truncate call. This handles the first case.
         if flags & os.O_TRUNC and flags & os.O_ACCMODE != os.O_RDONLY:
             try:
                 self.fs.truncate(name, 0, fh=fh)
@@ -162,7 +172,7 @@ class ShfsOperations(fuse.Operations):
         self.fs.rename(self._name(old), self._name(new))
         return 0
 
-    # --- gibt es nicht im flachen Namespace ----------------------------------
+    # --- Not supported in a flat namespace ------------------------------------
 
     def mkdir(self, path: str, mode: int) -> int:
         raise fuse.FuseOSError(errno.EPERM)
@@ -185,13 +195,20 @@ class ShfsOperations(fuse.Operations):
 
 def run_fuse(fs: FileSystem, mountpoint: str, *, allow_other: bool = False,
              debug: bool = False) -> None:
-    """Blockiert, bis der Mount beendet wird (fusermount -u, SIGINT/SIGTERM).
+    """ Run the FUSE main loop until the file system is unmounted.
 
-    Kernel-Cache aus: direct_io, kein keep_cache, attr/entry_timeout 1 s. Sonst hält der
-    Kernel eine zweite Kopie der Daten, die SHFS nicht kontrolliert.
+        Unmounting happens through fusermount -u, SIGINT or SIGTERM.
+
+        We switch off the kernel's FUSE caching. direct_io sends every read and write
+        to us instead of serving it from the page cache. We don't set keep_cache, and
+        attributes and directory entries expire after 1 second. Otherwise the kernel
+        would keep its own copy of data and attributes, which another host could change
+        on disk without the kernel noticing.
     """
     opts: dict[str, Any] = {
-        "foreground": True,  # kein fork: der Keepalive-Thread muss weiterleben
+        # Running in the background would fork, and the child process would not have
+        # the keepalive thread. The lease would expire 10 seconds after mounting.
+        "foreground": True,
         "debug": debug,
         "fsname": f"shfs:{fs.sb.fs_uuid}",
         "direct_io": True,
