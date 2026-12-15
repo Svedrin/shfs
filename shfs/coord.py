@@ -331,6 +331,13 @@ class EtcdCoordinator:
 
     # --- Meta lock ------------------------------------------------------------
 
+    def check_meta_lock(self) -> None:
+        """ Do nothing. The journal calls this before every commit.
+
+            The etcd meta lock lives as long as our lease, however long we hold it, so
+            there is no time limit to check. The PveCoordinator has one.
+        """
+
     @contextmanager
     def meta_lock(self) -> Iterator[None]:
         """ Hold the global meta lock for the duration of the `with` block.
@@ -396,11 +403,16 @@ class EtcdCoordinator:
 
     # --- File locks -----------------------------------------------------------
 
-    def lock_file(self, ino: int, mode: LockMode, count: int = 1) -> None:
+    def lock_file(self, ino: int, mode: LockMode, count: int = 1, generation: int = 0) -> None:
         """ Acquire a reader ("r") or writer ("w") lock on inode `ino`.
 
             This does not wait. If another host holds a conflicting lock, it raises
             FsBusy right away, and open() returns EBUSY to the caller.
+
+            `generation` is the generation of the inode the caller looked up. The etcd
+            keys don't need it. Keys of a deleted file are gone with the lock that
+            protected the delete, so a new file in the same slot always starts without
+            keys. The PveCoordinator does need it, see there.
 
             A reader creates its key only if there is no writer key, in a single
             transaction. A writer first creates the writer key if none exists, and then
@@ -522,6 +534,9 @@ class LocalCoordinator:
         if epoch is not None and epoch != self.epoch:
             raise FsIO("Handle stammt aus einer verlorenen Lease")
 
+    def check_meta_lock(self) -> None:
+        pass
+
     @contextmanager
     def meta_lock(self) -> Iterator[None]:
         deadline = time.monotonic() + META_LOCK_TIMEOUT
@@ -543,7 +558,7 @@ class LocalCoordinator:
                     self.table.meta_holder = None
             self.log.info("meta-lock: freigegeben")
 
-    def lock_file(self, ino: int, mode: LockMode, count: int = 1) -> None:
+    def lock_file(self, ino: int, mode: LockMode, count: int = 1, generation: int = 0) -> None:
         self.check()
         t = self.table
         with t.mutex:

@@ -67,18 +67,27 @@ class Transaction:
 
 class Journal:
     def __init__(self, dev: BlockDevice, sb: Superblock, host_id: str,
-                 check: Callable[[], None] | None = None) -> None:
+                 check: Callable[[], None] | None = None,
+                 guard: Callable[[], None] | None = None) -> None:
         """ `check` is called before every write to the disk.
 
             The file system passes the coordinator's fencing check here. A host that has
             lost its etcd lease no longer holds the meta lock, so another host may
             already be using the journal, and we must not write to it anymore.
+
+            `guard` is called once before a transaction is committed. The file system
+            passes the coordinator's check_meta_lock() here. With the PveCoordinator,
+            the meta lock expires after a fixed time, and the guard aborts a
+            transaction that would start too close to that point. It runs only before
+            the commit, because a transaction that has been committed must be finished,
+            or the caller's view in RAM would disagree with what recovery replays.
         """
         self.dev = dev
         self.start = sb.journal_start
         self.sb = sb
         self.log = host_logger("journal", host_id)
         self.check = check or (lambda: None)
+        self.guard = guard or (lambda: None)
 
     def _read_header(self) -> JournalHeader | None:
         return JournalHeader.unpack(self.dev.read_block(self.start))
@@ -191,6 +200,7 @@ class Journal:
             # one now, the caller has skipped recover(). Writing our transaction would
             # overwrite the old one before it reached its final locations, so we refuse.
             raise FsCorrupt("Journal ist nicht leer, recover() fehlt")
+        self.guard()
         seq = hdr.seq
         targets = list(tx.blocks)
         data = [tx.blocks[b] for b in targets]

@@ -180,7 +180,8 @@ def fsck(path: str, *, do_repair: bool = False, etcd: str | None = None,
             coord = EtcdCoordinator(etcd, str(sb.fs_uuid), host_id)
             coord.start()
         try:
-            journal = Journal(dev, sb, host_id, check=coord.check if coord else None)
+            journal = Journal(dev, sb, host_id, check=coord.check if coord else None,
+                              guard=coord.check_meta_lock if coord else None)
             with coord.meta_lock() if coord else nullcontext():
                 repaired = repair(dev, sb, journal) if do_repair else []
                 report = check(dev, sb)

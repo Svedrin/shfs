@@ -99,7 +99,8 @@ class FileSystem:
         self.coord = coord
         self.sb = read_superblock(dev)
         self.log = host_logger("fs", coord.host_id)
-        self.journal = Journal(dev, self.sb, coord.host_id, check=coord.check)
+        self.journal = Journal(dev, self.sb, coord.host_id, check=coord.check,
+                               guard=coord.check_meta_lock)
         # FUSE calls us from several threads. A single lock for all operations of this
         # host is the simplest way to keep _files and _handles consistent. Performance
         # is not a goal of this project.
@@ -287,7 +288,7 @@ class FileSystem:
             # replaced while lock_file() runs, the lock belongs to the old lease, and the
             # OpenFile must carry the old epoch so that _get() rejects it.
             epoch = self.coord.epoch
-            self.coord.lock_file(new.ino, "w")
+            self.coord.lock_file(new.ino, "w", generation=new.generation)
             try:
                 inode = self._fresh_inode(new.ino, new.generation)
             except Exception:
@@ -316,7 +317,7 @@ class FileSystem:
                 return fh
 
             epoch = self.coord.epoch  # Read before locking, see create().
-            self.coord.lock_file(found.ino, mode)
+            self.coord.lock_file(found.ino, mode, generation=found.generation)
             try:
                 inode = self._fresh_inode(found.ino, found.generation)
             except Exception:
@@ -505,7 +506,7 @@ class FileSystem:
             yield of
             return
         epoch = self.coord.epoch
-        self.coord.lock_file(found.ino, "w")
+        self.coord.lock_file(found.ino, "w", generation=found.generation)
         try:
             inode = self._fresh_inode(found.ino, found.generation)
             of = OpenFile(ino=inode.ino, inode=inode, mode="w", epoch=epoch)
@@ -585,7 +586,7 @@ class FileSystem:
             if self._current(found.ino) is not None:
                 raise FsBusy(f"{name} ist auf diesem Host geöffnet")
             # The writer lock fails with EBUSY if any other host has the file open.
-            self.coord.lock_file(found.ino, "w")
+            self.coord.lock_file(found.ino, "w", generation=found.generation)
             try:
                 with self._meta():
                     inode = self._fresh_inode(found.ino, found.generation)
@@ -618,7 +619,7 @@ class FileSystem:
             # handles on this host share that lock, so we check for them separately.
             if self._current(found.ino) is not None:
                 raise FsBusy(f"{old} ist auf diesem Host geöffnet")
-            self.coord.lock_file(found.ino, "w")
+            self.coord.lock_file(found.ino, "w", generation=found.generation)
             try:
                 with self._meta():
                     if any(i.name == new for i in scan_inodes(self.dev, self.sb)):
