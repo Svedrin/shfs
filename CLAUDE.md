@@ -1,6 +1,7 @@
 # SHFS – Hinweise für die Arbeit am Code
 
-Experimentelles Shared-Disk-Dateisystem (Python, FUSE über mfusepy, Koordination über etcd).
+Experimentelles Shared-Disk-Dateisystem (Python, FUSE über mfusepy, Koordination über etcd
+oder `/etc/pve` eines Proxmox-Clusters).
 Überblick, Bedienung und Abweichungen von der Spec: README.md. Die Spec ist das PDF im
 Projektverzeichnis.
 
@@ -11,6 +12,10 @@ Projektverzeichnis.
 - In dieser Sandbox geht FUSE nur in Docker-Containern: `lab/run-integration.sh` (FUSE +
   etcd), `lab/run-integration.sh pytest -q` (alle Tests inkl. etcd), `lab/lease-loss.sh`.
   etcd-Image: `gcr.io/etcd-development/etcd:v3.5.17` (quay.io ist blockiert).
+- PveCoordinator (`coord_pve.py`, Spec: `SHFS-Erweiterung_PveCoordinator.pdf`): Unit-Tests
+  in `tests/test_pve.py` gegen ein simuliertes `/etc/pve`, FUSE mit zwei simulierten Nodes:
+  `lab/run-integration.sh lab/pve-integration.sh` (dauert gut eine Minute wegen 30 s
+  Karenzzeit). Ein echter PVE-Cluster steht hier nicht zur Verfügung.
 
 ## Konventionen (aus der Spec)
 

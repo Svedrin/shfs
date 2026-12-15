@@ -11,7 +11,8 @@ Es geht ums Lernen, nicht um Produktionsreife. Grundlage ist die Spezifikation
 
 Auf einem Proxmox-Cluster kann alternativ auch das Cluster-Dateisystem `/etc/pve`
 als Lock-Mechanismus verwendet werden. Dies ist unter
-[SHFS-Erweiterung: PveCoordinator](SHFS-Erweiterung_PveCoordinator.pdf) spezifiziert.
+[SHFS-Erweiterung: PveCoordinator](SHFS-Erweiterung_PveCoordinator.pdf) spezifiziert
+und mit `shfs mount … --coord pve` umgesetzt (siehe [Proxmox VE statt etcd](#proxmox-ve-statt-etcd)).
 
 ## Schnellstart (ein Rechner, ohne etcd)
 
@@ -52,8 +53,9 @@ zwei Logs nebeneinander lesen sich wie ein Protokoll.
 |---|---|
 | `shfs mkfs <dev> [--size 10G] [--uuid …]` | Dateisystem anlegen (mit `--size` auch die sparse Image-Datei) |
 | `shfs dump <dev> [--inode N] [--all]` | Superblock, Journal-Header, belegte Extents und Inodes anzeigen |
-| `shfs fsck <dev> [--repair] [--etcd URL]` | Konsistenz prüfen; mit `--etcd` online unter dem Meta-Lock |
+| `shfs fsck <dev> [--repair] [--etcd URL \| --coord pve]` | Konsistenz prüfen; mit `--etcd` oder `--coord pve` online unter dem Meta-Lock |
 | `shfs mount <dev> <mnt> --etcd URL --host-id ID` | FUSE-Mount im Vordergrund; `--allow-other`, `-v`, `--debug` |
+| `shfs mount <dev> <mnt> --coord pve` | dasselbe mit `/etc/pve` statt etcd, Host-ID ist der PVE-Node-Name |
 
 Crash-Punkte zum Ausprobieren: `SHFS_CRASH_AT=before_commit|after_commit|after_checkpoint`
 lässt den Prozess genau dort mit `os._exit(1)` sterben. Danach zeigt `shfs dump` den
@@ -72,6 +74,7 @@ Dünne Schichten, jede kennt nur die darunter. Von unten nach oben gelesen:
 | `meta.py` | Superblock, Bitmap und Inodes frisch von der Disk lesen (mit CRC-Retry) |
 | `journal.py` | `Journal.transaction()` als Context-Manager, commit → checkpoint, `recover()` |
 | `coord.py` | `EtcdCoordinator` (etcd-JSON-API mit `requests`), `LocalCoordinator` für Tests |
+| `coord_pve.py` | `PveCoordinator` über `/etc/pve`, `QuorumWatcher`, `read_members`, `atomic_write_json` |
 | `fs.py` | `FileSystem`: die ganze Logik. Weiß nichts von FUSE und HTTP |
 | `fuse_adapter.py` | mfusepy-Callbacks → `FileSystem`, Exceptions → errno |
 | `mkfs.py`, `fsck.py`, `dump.py` | CLI-Werkzeuge |
@@ -98,6 +101,7 @@ etcd-Keys unter `/shfs/<fs_uuid>/`: `hosts/<host_id>`, `meta-lock`,
 lab/run-integration.sh pytest -q    # alle Tests im Container, inkl. etcd
 lab/run-integration.sh              # FUSE: qemu-img, dd, EBUSY-Regeln, kill -9 (Milestone 4+5)
 lab/lease-loss.sh                   # zwei Container, einer verliert etcd (Milestone 7, simuliert)
+lab/run-integration.sh lab/pve-integration.sh   # FUSE mit --coord pve und simuliertem /etc/pve
 ```
 
 Die `lab/`-Skripte brauchen Docker; FUSE läuft dort im Container
@@ -144,6 +148,55 @@ schlägt der Start mit EBUSY fehl, während B eigene Images anlegt.
 Milestone 7: `iptables -A OUTPUT -p tcp --dport 2379 -j DROP` auf Host A, dann übernimmt
 Host B das Image nach etwa 10 s; anschließend `shfs fsck --etcd …`.
 
+## Proxmox VE statt etcd
+
+Auf den Nodes eines PVE-Clusters braucht SHFS kein etcd. `--coord pve` koordiniert über
+das Cluster-Dateisystem pmxcfs, Split-Brain verhindert das Quorum des Clusters.
+Voraussetzungen: mindestens 3 Nodes (oder 2 plus QDevice), dieselbe LUN auf allen Nodes,
+der Daemon läuft als root.
+
+```bash
+shfs mount $DEV /var/lib/shfs --coord pve --allow-other   # auf jedem Node
+shfs fsck $DEV --coord pve                                # online, neben laufenden Daemons
+```
+
+Was in `/etc/pve` liegt:
+
+```
+/etc/pve/priv/lock/shfs-<uuid>-meta/    Meta-Lock (mkdir, verfällt in pmxcfs nach 120 s)
+/etc/pve/priv/shfs/<uuid>/mounts/<node>.json   wer gemountet hat (PID, Boot-ID, Zeit)
+/etc/pve/priv/shfs/<uuid>/locks/<ino>.json     {"generation": 7, "writer": "pve2", "readers": {}}
+```
+
+Der Daemon liest `.members` jede Sekunde. Sieht er 4 s lang kein Quorum, fenced er sich
+selbst, und alle Handles liefern EIO. Ist ein Node 30 s ununterbrochen offline, räumen
+die anderen seine Einträge ab, beim nächsten `open` der Datei oder im Hintergrund alle
+60 s. Das Meta-Lock wird jede Sekunde neu versucht, nach 30 s gibt es EAGAIN. Hält ein
+Daemon das Meta-Lock seit 45 s, beginnt er keinen Journal-Commit mehr.
+
+| PVE-Meilenstein | Stand | Nachweis |
+|---|---|---|
+| 1 PveCoordinator gegen simuliertes Verzeichnis | fertig | `tests/test_pve.py` (alle Lock-Tests der etcd-Variante, Generation, Aufräumen, Fencing, Zeitwächter) |
+| 1+ FUSE mit zwei simulierten Nodes | fertig | `lab/pve-integration.sh` (EBUSY, EIO nach ≤ 4 s, Übernahme nach 30 s) |
+| 2 Nested-PVE-Lab mit 3 Nodes und iSCSI | Anleitung unten | braucht einen PVE-Cluster |
+| 3 Netztrennung per iptables | Anleitung unten | braucht einen PVE-Cluster |
+| 4 Absturz mit gehaltenem Meta-Lock | Anleitung unten | braucht pmxcfs (Verfall nach 120 s) |
+
+Die Simulation gibt jedem Node ein eigenes Verzeichnis mit eigener `.members` und einem
+Symlink `priv` auf ein gemeinsames Verzeichnis, wie auf einem echten Cluster. Nicht
+simulierbar: der Verfall des Meta-Locks nach 120 s und ein read-only `/etc/pve` ohne Quorum.
+
+Lab mit echtem Cluster: drei PVE-VMs zu einem Cluster verbinden (`pvecm create lab`,
+`pvecm add …`), auf jedem Node dieselbe iSCSI-LUN einbinden (wie im Lab unten), einmal
+`shfs mkfs $DEV`, dann auf jedem Node `shfs mount $DEV /var/lib/shfs --coord pve`.
+Zuerst `cat /etc/pve/.members` mit dem in `read_members()` angenommenen Format vergleichen.
+Meilenstein 2: zweites schreibendes `open` auf einem anderen Node gibt EBUSY.
+Meilenstein 3: auf pve3 `iptables -A INPUT -p udp --dport 5405:5412 -j DROP` und dasselbe
+für OUTPUT; pve3 liefert nach höchstens 4 s EIO, pve1 öffnet das Image nach etwa 30 s,
+danach `shfs fsck --coord pve`. Meilenstein 4: auf einem Node mit
+`SHFS_CRASH_AT=after_commit` eine Datei anlegen; ein anderer Node bekommt das Meta-Lock
+nach spätestens 120 s, und `recover()` spielt das Journal ein (im Log: `journal: recover`).
+
 ## Interpretationen und Abweichungen von der Spec
 
 * **Bitmap-Blöcke ohne CRC.** Die Spec verlangt eine CRC für jeden Metadatenblock, aber
@@ -170,6 +223,30 @@ Host B das Image nach etwa 10 s; anschließend `shfs fsck --etcd …`.
   10 s.
 * Eine `host_id`, die in etcd schon registriert ist, wird beim Mount abgelehnt.
 
+PveCoordinator:
+
+* **`lock_file` bekommt die Inode-Generation.** Eine Lock-Datei mit kleinerer
+  Generation gehört zu einer gelöschten Datei und wird überschrieben (Spec). Eine mit
+  größerer Generation heißt, dass die nachgeschlagene Datei gelöscht wurde; dann gibt es
+  ENOENT statt die Einträge der neuen Datei anzufassen.
+* **Zeitwächter nur vor dem Commit.** Das Journal ruft vor jedem Commit
+  `coord.check_meta_lock()` auf. Nach dem Commit wird die Transaktion immer zu Ende
+  geführt, sonst wiche der Stand im RAM von dem ab, was `recover()` später einspielt.
+* **Offline-Zeit zählt nur bei eigenem Quorum.** Ohne Quorum zeigt `.members` die
+  anderen Nodes als offline, obwohl man selbst abgeschnitten ist. Diese Zeit zählt
+  nicht, sonst würde ein Node nach der Rückkehr fremde Locks sofort abräumen.
+* **Zwei Hintergrund-Threads.** Der `QuorumWatcher` liest nur `.members`; Neu-Registrieren
+  und Aufräumen laufen in einem zweiten Thread, weil sie bis zu 30 s auf das Meta-Lock
+  warten können und der Watcher in der Zeit sonst ein Fencing auslösen würde.
+* **Zweiter Daemon auf demselben Node** wird abgelehnt, wenn `mounts/<node>.json` aus
+  dem aktuellen Boot stammt und die PID noch lebt.
+* **`fsck --coord pve`** holt nur das Meta-Lock und registriert sich nicht, damit es die
+  Einträge eines Daemons auf demselben Node nicht abräumt.
+* **Ohne `cluster`-Eintrag in `.members`** (Einzel-Node ohne Cluster) gilt der Node als
+  nicht quorate, der Mount schlägt fehl.
+* **Zweistufige Allokation** aus der Spec ist nicht umgesetzt; der Zeitwächter fängt
+  langsames Nullen ab.
+
 ## Bekannte Lücken
 
 * **Selbst-Fencing ist kein echtes Fencing** (siehe Spec): ein hängender Prozess, I/Os in
@@ -183,6 +260,11 @@ Host B das Image nach etwa 10 s; anschließend `shfs fsck --etcd …`.
   gespeicherte stehen.
 * Maximal 4096 Dateien und 112 GiB pro Datei, kein Rename über eine bestehende Datei
   (EEXIST), keine Unterverzeichnisse.
+* **PVE: abgestürzter Daemon auf gesundem Node.** Die anderen räumen nur Einträge von
+  Nodes ab, die offline sind. Stürzt nur der Daemon ab, bleiben seine Locks stehen, bis
+  er auf diesem Node neu mountet. Bei etcd wären sie nach 10 s weg.
+* **PVE: nicht am echten Cluster getestet.** Das Format von `.members`, `rename` in
+  pmxcfs und das Verhalten von `utime(0, 0)` stammen aus der Spec und den PVE-Quellen.
 
 ## Erweiterungen für danach
 

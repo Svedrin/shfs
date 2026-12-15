@@ -12,11 +12,12 @@ RAM. The code in this module therefore follows a few rules everywhere:
   writer keeps the file size and mtime in RAM, and writes them to disk on fsync, on
   release, and with every extent allocation.
 * Before every access to the LUN, we call coord.check(). If this host has lost its
-  etcd lease, another host may hold our locks by now, and we must stop writing.
+  etcd lease or the quorum of its PVE cluster, another host may hold our locks by now,
+  and we must stop writing.
 
 Locks belong to hosts, not to processes or file handles. All handles that this host
 has open for the same file share one OpenFile object, which holds the in-RAM inode.
-The etcd lock is released when the last of these handles is released.
+The file lock is released when the last of these handles is released.
 """
 
 from __future__ import annotations
