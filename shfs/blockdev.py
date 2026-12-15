@@ -88,6 +88,40 @@ class BlockDevice:
 
     # --- Metadata, through O_DIRECT, in 4 KiB blocks ------------------------
 
+    #  Why mmap.mmap(-1, count * BLOCK_SIZE) ?
+    #
+    #  It creates a buffer in memory that is guaranteed to start on a page boundary.
+    #  The metadata writes need that because of O_DIRECT.
+    #
+    #  What the call does: mmap.mmap(-1, n) asks the kernel for n bytes of anonymous
+    #  memory. The -1 means "no file behind it", so it's just fresh memory that you
+    #  can read and write like a bytearray. The kernel always hands out mmap memory in
+    #  whole pages, so the buffer starts at a multiple of 4096.
+    #
+    #  Why that matters: the metadata file descriptor is opened with O_DIRECT
+    #  (shfs/blockdev.py:57), which bypasses the page cache. That's how every host
+    #  sees what other hosts have written to the metadata. But O_DIRECT has strict
+    #  rules:
+    #  - The offset and length must be multiples of the block size. The code handles
+    #    that itself, since it only reads and writes whole 4 KiB blocks.
+    #  - The memory address of the buffer must also be aligned. You have no control
+    #    over where a normal Python bytes or bytearray lands in memory. If it's
+    #    misaligned, pwrite fails with EINVAL.
+    #
+    #  How write_blocks() uses it (shfs/blockdev.py:107):
+    #  1. buf = mmap.mmap(-1, len(data)) gets an aligned buffer of the right size.
+    #  2. buf.write(data) copies the metadata into it.
+    #  3. os.pwritev(self.fd_meta, [buf], …) hands that buffer straight to the kernel.
+    #     pwritev is used instead of pwrite because it takes a buffer object without
+    #     making another copy into an unaligned bytes.
+    #  4. buf.close() frees the memory again.
+    #
+    #  read_blocks() does the same thing in reverse: aligned buffer, preadv into it,
+    #  then bytes(buf) copies the result out.
+    #
+    #  It's the Python version of posix_memalign() in C, which Python has no direct
+    #  equivalent for.
+
     def read_blocks(self, start: int, count: int) -> bytes:
         buf = mmap.mmap(-1, count * BLOCK_SIZE)
         try:

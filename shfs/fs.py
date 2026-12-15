@@ -410,6 +410,48 @@ class FileSystem:
 
     # --- read / write ---------------------------------------------------------
 
+    # ❯ how is this code able to achieve 1500 IOPS with 2% CPU load? this is python
+    #   we're talking about, no? :D
+    #
+    # ● Yes, it's plain Python. 1500 IOPS just isn't much work, and the path a read or
+    #   write takes is short.
+    #
+    #   Rough numbers (estimates, not measured): 1500 IOPS leaves about 670 µs per
+    #   operation. Getting from the kernel through libfuse into a Python callback and
+    #   back typically costs a few tens of µs. That's somewhere around 30–75 ms of CPU
+    #   per second, or 3–7% of one core. Tools like top in summary view or the PVE
+    #   graphs show load as a share of all cores, so on a machine with 4+ cores that
+    #   comes out at about 2%.
+    #
+    #   Why each operation is so cheap:
+    #   - No network or metadata on the I/O path. Locks come from etcd or /etc/pve
+    #     once, at open. After that, write() (shfs/fs.py:435) does a dict lookup, a
+    #     divmod, coord.check() (which compares local timestamps and never talks to
+    #     etcd), and one os.pwrite. read() is the same with os.pread.
+    #   - The data goes through the page cache (shfs/blockdev.py:130). Only metadata
+    #     uses O_DIRECT. A pwrite usually just copies into RAM. The real disk writes
+    #     happen in kernel flusher threads or on fsync, and that CPU time often isn't
+    #     counted against the shfs process.
+    #   - Allocation is rare. Extents are 128 MiB, so the meta lock, journal and bitmap
+    #     are only needed every 128 MiB of new data. Overwriting a qcow2 that has
+    #     already grown doesn't need them at all.
+    #   - The real work happens in C. pread/pwrite release the GIL, and Python just
+    #     hands buffers back and forth.
+    #   - QEMU waits on latency, not CPU. At typical VM queue depths the process mostly
+    #     sits waiting for the disk, and waiting costs no CPU.
+    #
+    #   Where it would show its limits:
+    #   - A single RLock (fs.py) serializes all operations of a host, so more
+    #     parallelism won't add throughput.
+    #   - read() copies data several times (bytearray, bytes(out), and again in the
+    #     FUSE binding). That hurts with large blocks.
+    #   - Somewhere in the tens of thousands of IOPS, the per-operation Python overhead
+    #     would become the bottleneck long before the disk does.
+    #
+    #   So 1500 IOPS at 2% load is plausible because the hot path does almost nothing
+    #   in Python. If you want hard numbers, I can run an fio comparison on the mount
+    #   against the raw image in the lab container.
+
     def read(self, fh: int, offset: int, length: int) -> bytes:
         with self._lock:
             of = self._get(fh)
