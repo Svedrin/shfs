@@ -68,6 +68,28 @@ class FsBadHandle(FsError):
     errno = errno.EBADF
 
 
+class FsNotDir(FsError):
+    errno = errno.ENOTDIR
+
+
+class FsIsDir(FsError):
+    errno = errno.EISDIR
+
+
+class FsNotEmpty(FsError):
+    errno = errno.ENOTEMPTY
+
+
+class FsCrossDevice(FsError):
+    """ Renaming a directory is not supported.
+
+        mv and shutil.move treat EXDEV like a move to another file system and fall back
+        to copying the tree and deleting the original.
+    """
+
+    errno = errno.EXDEV
+
+
 # --- Logging ---------------------------------------------------------------
 
 

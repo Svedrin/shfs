@@ -15,6 +15,16 @@ RAM. The code in this module therefore follows a few rules everywhere:
   etcd lease or the quorum of its PVE cluster, another host may hold our locks by now,
   and we must stop writing.
 
+The inode table has no directory entries. Every inode stores its full path as its name,
+such as "images/100/vm-100-disk-0.qcow2", and a directory is an inode with S_IFDIR
+in its mode and no extents. Listing a directory means scanning the inode table for
+names with that prefix, which listdir did anyway. A file may only be created inside a
+directory whose inode exists, and rmdir refuses while any name starts with the
+directory's path. Both checks happen under the meta lock in the same scan that makes
+the change, so another host cannot remove a directory while we create a file in it.
+Renaming a directory would have to rename every name below it, so we refuse it with
+EXDEV, and mv falls back to copying.
+
 Locks belong to hosts, not to processes or file handles. All handles that this host
 has open for the same file share one OpenFile object, which holds the in-RAM inode.
 The file lock is released when the last of these handles is released.
@@ -33,8 +43,8 @@ from dataclasses import dataclass
 from . import bitmap
 from .blockdev import BlockDevice
 from .common import (
-    FsBadHandle, FsBusy, FsExists, FsFileTooBig, FsInvalid, FsIO, FsNoSpace, FsNotFound,
-    host_logger,
+    FsBadHandle, FsBusy, FsCrossDevice, FsExists, FsFileTooBig, FsInvalid, FsIO, FsIsDir,
+    FsNoSpace, FsNotDir, FsNotEmpty, FsNotFound, host_logger,
 )
 from .coord import EtcdCoordinator, LocalCoordinator, LockMode
 from .coord_pve import PveCoordinator
@@ -90,9 +100,24 @@ class OpenFile:
 
 
 def check_name(name: str) -> None:
-    if not name or name in (".", "..") or "/" in name or "\0" in name:
+    """ Reject paths that would not round-trip through the flat name table.
+
+        An empty component, as in "a//b" or "a/", would create a name that no FUSE
+        path ever resolves to. The 255 byte limit applies to the whole path, because
+        the inode stores it in one name field.
+    """
+    if "\0" in name or any(part in ("", ".", "..") for part in name.split("/")):
         raise FsInvalid(f"ungültiger Dateiname {name!r}")
     encode_name(name)  # Raises FsNameTooLong if the name exceeds 255 bytes.
+
+
+def parent_of(name: str) -> str:
+    """ Return the directory that contains `name`, or "" for the root directory. """
+    return name.rpartition("/")[0]
+
+
+def is_dir(inode: Inode) -> bool:
+    return stat_mod.S_ISDIR(inode.mode)
 
 
 class FileSystem:
@@ -233,9 +258,30 @@ class FileSystem:
         self._name_hint = {i.name: i.ino for i in inodes}
         return inodes
 
-    def listdir(self) -> list[str]:
+    def listdir(self, path: str = "") -> list[str]:
+        """ Return the names of the entries directly inside `path`, without the prefix.
+
+            `path` is "" for the root directory.
+        """
         self.coord.check()
-        return [i.name for i in self._scan()]
+        inodes = self._scan()
+        if path:
+            self._check_dir(inodes, path)
+        prefix = f"{path}/" if path else ""
+        return [i.name[len(prefix):] for i in inodes
+                if i.name.startswith(prefix) and "/" not in i.name[len(prefix):]]
+
+    @staticmethod
+    def _check_dir(inodes: list[Inode], path: str) -> None:
+        """ Raise unless `path` names a directory among `inodes`. "" is the root. """
+        if not path:
+            return
+        for inode in inodes:
+            if inode.name == path:
+                if not is_dir(inode):
+                    raise FsNotDir(path)
+                return
+        raise FsNotFound(path)
 
     def getattr(self, name: str) -> Stat:
         self.coord.check()
@@ -262,26 +308,62 @@ class FileSystem:
 
     # --- create, open, release ------------------------------------------------
 
+    def _new_inode(self, name: str, mode: int, uid: int, gid: int) -> Inode:
+        """ Write a new inode for `name` into a free slot, and return it.
+
+            `mode` includes the file type. The caller holds self._lock. We check under
+            the meta lock that the parent directory exists. If another host removed it
+            after our lookup, rmdir has already committed and our scan sees that.
+        """
+        with self._meta():
+            inodes = list(scan_inodes(self.dev, self.sb, only_used=False))
+            used = [i for i in inodes if i.used]
+            if any(i.name == name for i in used):
+                raise FsExists(name)
+            self._check_dir(used, parent_of(name))
+            free = next((i for i in inodes if not i.used), None)
+            if free is None:
+                raise FsNoSpace("keine freien Inodes")
+            now = self._now()
+            new = Inode(ino=free.ino, flags=INODE_USED, generation=free.generation + 1,
+                        mode=mode, uid=uid, gid=gid, mtime_ns=now, ctime_ns=now, name=name)
+            with self.journal.transaction() as tx:
+                tx.write(self._inode_block(new.ino), new.pack())
+        self._name_hint[name] = new.ino
+        return new
+
+    def mkdir(self, name: str, mode: int = 0o755, uid: int = 0, gid: int = 0) -> None:
+        check_name(name)
+        with self._lock:
+            new = self._new_inode(name, stat_mod.S_IFDIR | (mode & 0o7777), uid, gid)
+            self.log.info("mkdir %r -> ino %d gen %d", name, new.ino, new.generation)
+
+    def rmdir(self, name: str) -> None:
+        """ Remove the directory `name` if nothing is inside it.
+
+            Directories never hold file locks, because nobody opens them for reading or
+            writing. The meta lock alone protects the check for children against a
+            create() on another host.
+        """
+        with self._lock:
+            with self._meta():
+                inodes = list(scan_inodes(self.dev, self.sb))
+                self._check_dir(inodes, name)
+                if any(i.name.startswith(f"{name}/") for i in inodes):
+                    raise FsNotEmpty(name)
+                inode = next(i for i in inodes if i.name == name)
+                # Keep the generation, like unlink() does.
+                empty = Inode(ino=inode.ino, generation=inode.generation, ctime_ns=self._now())
+                with self.journal.transaction() as tx:
+                    tx.write(self._inode_block(inode.ino), empty.pack())
+            self._name_hint.pop(name, None)
+            self.log.info("rmdir %r ino %d", name, inode.ino)
+
     def create(self, name: str, mode: int = 0o644, uid: int = 0, gid: int = 0) -> int:
         check_name(name)
         with self._lock:
-            with self._meta():
-                free: Inode | None = None
-                for inode in scan_inodes(self.dev, self.sb, only_used=False):
-                    if inode.used and inode.name == name:
-                        raise FsExists(name)
-                    if not inode.used and free is None:
-                        free = inode
-                if free is None:
-                    raise FsNoSpace("keine freien Inodes")
-                now = self._now()
-                new = Inode(ino=free.ino, flags=INODE_USED, generation=free.generation + 1,
-                            mode=stat_mod.S_IFREG | (mode & 0o7777), uid=uid, gid=gid,
-                            mtime_ns=now, ctime_ns=now, name=name)
-                with self.journal.transaction() as tx:
-                    tx.write(self._inode_block(new.ino), new.pack())
+            new = self._new_inode(name, stat_mod.S_IFREG | (mode & 0o7777), uid, gid)
             self.log.info("create %r -> ino %d gen %d", name, new.ino, new.generation)
-            self._name_hint[name] = new.ino
             # The file is visible to other hosts as soon as the transaction is checkpointed,
             # but we only get the writer lock after releasing the meta lock. In between,
             # another host may open the file, and then lock_file() raises EBUSY.
@@ -303,6 +385,8 @@ class FileSystem:
         mode: LockMode = "r" if flags & os.O_ACCMODE == os.O_RDONLY else "w"
         self.coord.check()
         found = self.lookup(name)
+        if is_dir(found):
+            raise FsIsDir(name)
         with self._lock:
             # If another handle on this host already holds a lock for the file, the new
             # handle shares it. Locks belong to hosts, so there is nothing to ask etcd.
@@ -589,6 +673,8 @@ class FileSystem:
         with self._lock, self._writer(name, fh) as of:
             self.coord.check(of.epoch)
             inode = of.inode
+            if is_dir(inode):
+                raise FsIsDir(name)
             old = inode.size
             if size < old:
                 # The last extent that remains may have data past the new end of the
@@ -629,7 +715,8 @@ class FileSystem:
         with self._lock, self._writer(name) as of:
             inode = of.inode
             if mode is not None:
-                inode.mode = stat_mod.S_IFREG | (mode & 0o7777)
+                # chmod on a directory must leave it a directory.
+                inode.mode = stat_mod.S_IFMT(inode.mode) | (mode & 0o7777)
             # chown(2) passes -1 for an ID that should not change. Depending on the FUSE
             # binding, it arrives as -1 or as the unsigned 32 bit value 0xFFFFFFFF.
             if uid is not None and uid not in (-1, 0xFFFFFFFF):
@@ -643,6 +730,8 @@ class FileSystem:
 
     def unlink(self, name: str) -> None:
         found = self.lookup(name)
+        if is_dir(found):
+            raise FsIsDir(name)
         with self._lock:
             # Deleting an open file would free extents that a handle still writes to.
             # POSIX would keep the file around until the last close, but there is no
@@ -679,6 +768,9 @@ class FileSystem:
         if old == new:
             return
         found = self.lookup(old)
+        if is_dir(found):
+            # Every name below the directory would have to change in one transaction.
+            raise FsCrossDevice(f"{old} ist ein Verzeichnis")
         with self._lock:
             # Like unlink(), rename() holds the writer lock only while it runs. Open
             # handles on this host share that lock, so we check for them separately.
@@ -687,11 +779,13 @@ class FileSystem:
             self.coord.lock_file(found.ino, "w", generation=found.generation)
             try:
                 with self._meta():
-                    if any(i.name == new for i in scan_inodes(self.dev, self.sb)):
+                    inodes = list(scan_inodes(self.dev, self.sb))
+                    if any(i.name == new for i in inodes):
                         # POSIX rename replaces an existing target. That would mean
                         # deleting the target in the same transaction, which the spec
                         # leaves for later.
                         raise FsExists(new)
+                    self._check_dir(inodes, parent_of(new))
                     inode = self._fresh_inode(found.ino, found.generation)
                     inode.name = new
                     inode.ctime_ns = self._now()

@@ -12,11 +12,14 @@ import pytest
 
 from shfs import bitmap
 from shfs.blockdev import BlockDevice
-from shfs.common import FsBadHandle, FsBusy, FsExists, FsInvalid, FsIO, FsNoSpace, FsNotFound
+from shfs.common import (
+    FsBadHandle, FsBusy, FsCrossDevice, FsExists, FsInvalid, FsIO, FsIsDir, FsNoSpace,
+    FsNotDir, FsNotEmpty, FsNotFound,
+)
 from shfs.coord import LocalCoordinator, LocalLockTable
 from shfs.fs import FileSystem
 from shfs.fsck import fsck
-from shfs.layout import EXTENT_SIZE
+from shfs.layout import EXTENT_SIZE, Inode
 from shfs.meta import read_bitmap
 
 MiB = 1024 * 1024
@@ -76,7 +79,7 @@ def test_create_existing_and_bad_names(fs):
     fs.release(fs.create("a"))
     with pytest.raises(FsExists):
         fs.create("a")
-    for bad in ("", ".", "..", "x/y"):
+    for bad in ("", ".", "..", "/a", "a/", "a//b", "a/../b"):
         with pytest.raises(FsInvalid):
             fs.create(bad)
     with pytest.raises(FsNotFound):
@@ -170,6 +173,84 @@ def test_rename(fs):
         fs.rename("a", "b")
     fs.rename("a", "c")
     assert sorted(fs.listdir()) == ["b", "c"]
+
+
+def test_directories(fs, image):
+    with pytest.raises(FsNotFound):
+        fs.create("images/100/vm.raw")  # The parent directories do not exist yet.
+    fs.mkdir("images")
+    fs.mkdir("images/100")
+    with pytest.raises(FsExists):
+        fs.mkdir("images")
+    fh = fs.create("images/100/vm.raw")
+    fs.write(fh, 0, b"x")
+    fs.release(fh)
+    fs.release(fs.create("top.raw"))
+    assert sorted(fs.listdir()) == ["images", "top.raw"]
+    assert fs.listdir("images") == ["100"]
+    assert fs.listdir("images/100") == ["vm.raw"]
+    with pytest.raises(FsNotDir):
+        fs.listdir("top.raw")
+    with pytest.raises(FsNotDir):
+        fs.create("top.raw/x")
+    with pytest.raises(FsNotFound):
+        fs.listdir("nope")
+    assert fs.getattr("images").allocated == 0
+    fs.setattr("images", mode=0o700)
+    assert fs.getattr("images").mode == 0o40700
+
+    with pytest.raises(FsIsDir):
+        fs.open("images")
+    with pytest.raises(FsIsDir):
+        fs.unlink("images")
+    with pytest.raises(FsIsDir):
+        fs.truncate("images", 0)
+    with pytest.raises(FsNotDir):
+        fs.rmdir("top.raw")
+    with pytest.raises(FsNotEmpty):
+        fs.rmdir("images")
+    with pytest.raises(FsCrossDevice):
+        fs.rename("images", "imgs")
+
+    # Files move between directories, but only into one that exists.
+    with pytest.raises(FsNotFound):
+        fs.rename("images/100/vm.raw", "images/101/vm.raw")
+    fs.mkdir("images/101")
+    fs.rename("images/100/vm.raw", "images/101/vm.raw")
+    fs.rmdir("images/100")
+    assert fs.listdir("images") == ["101"]
+    fh = fs.open("images/101/vm.raw")
+    assert fs.read(fh, 0, 1) == b"x"
+    fs.release(fh)
+    assert_clean(image)
+
+
+def test_rmdir_and_create_on_two_hosts(mkhost):
+    """ The parent check happens under the meta lock, against what is on disk.
+
+        B looked up the directory before A removed it. Without the check in the same
+        scan that allocates the inode, B would create a file below a missing directory.
+    """
+    a, b = mkhost("a"), mkhost("b")
+    a.mkdir("d")
+    assert b.listdir("d") == []
+    a.rmdir("d")
+    with pytest.raises(FsNotFound):
+        b.create("d/f")
+    b.mkdir("d")
+    b.release(b.create("d/f"))
+    with pytest.raises(FsNotEmpty):
+        a.rmdir("d")
+
+
+def test_fsck_reports_missing_parent(fs, image):
+    fs.mkdir("d")
+    fs.release(fs.create("d/f"))
+    # Clear the directory's slot behind the file system's back, like a bug would.
+    d = fs.lookup("d")
+    fs.dev.write_block(fs.sb.inode_block(d.ino), Inode(ino=d.ino, generation=d.generation).pack())
+    r = fsck(image)
+    assert any("'d' fehlt" in e for e in r.errors), r.errors
 
 
 def test_read_only_handle_cannot_write(fs):

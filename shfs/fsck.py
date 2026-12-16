@@ -10,6 +10,8 @@ Checks:
   * Every extent in an extent map exists on the LUN and is marked as used in the bitmap.
   * Every extent marked as used in the bitmap belongs to exactly one file.
   * No two files have the same name, and every inode passes its CRC check.
+  * The parent directory of every name exists and is a directory, and directories
+    own no extents.
 
 --repair fixes the subset of these problems that has an unambiguous fix. See repair().
 """
@@ -17,6 +19,7 @@ Checks:
 from __future__ import annotations
 
 import argparse
+import stat
 import sys
 from collections import defaultdict
 from contextlib import nullcontext
@@ -78,7 +81,21 @@ def check(dev: BlockDevice, sb: Superblock) -> Report:
     # reference it. More than one entry means two files share an extent.
     owners: dict[int, list[tuple[int, int]]] = defaultdict(list)
     names: dict[str, list[int]] = defaultdict(list)
-    for inode in scan_inodes(dev, sb, errors=crc_errors):
+    dirs: set[str] = set()
+    inodes = list(scan_inodes(dev, sb, errors=crc_errors))
+    for inode in inodes:
+        if stat.S_ISDIR(inode.mode):
+            dirs.add(inode.name)
+            if inode.size or any(inode.extent_map):
+                r.errors.append(f"ino {inode.ino} {inode.name!r}: Verzeichnis mit "
+                                "Größe oder Extents")
+    for inode in inodes:
+        # A name below a missing directory stays readable, but no listing shows it, and
+        # rmdir of the parent never sees it. A crash cannot cause this, because every
+        # create, mkdir and rmdir checks the parent in the same meta lock section.
+        parent = inode.name.rpartition("/")[0]
+        if parent and parent not in dirs:
+            r.errors.append(f"ino {inode.ino} {inode.name!r}: Verzeichnis {parent!r} fehlt")
         r.files += 1
         names[inode.name].append(inode.ino)
         if inode.size > MAX_FILE_SIZE:
