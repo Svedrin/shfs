@@ -259,6 +259,16 @@ nach spätestens 120 s, und `recover()` spielt das Journal ein (im Log: `journal
   Writer-Lock, während das Reader-Lock noch gilt, und gibt erst danach das Reader-Lock
   frei; es gibt also keinen Moment ohne Lock. Liest ein anderer Host, bleibt es bei
   EBUSY. Zurückgestuft wird nicht: Das Writer-Lock fällt erst mit dem letzten Handle.
+* **Unterverzeichnisse ohne Verzeichniseinträge.** Die Spec kennt nur `/`. Jeder Inode
+  speichert seinen vollen Pfad als Namen (`images/100/vm-100-disk-0.qcow2`), ein
+  Verzeichnis ist ein Inode mit `S_IFDIR` und ohne Extents; `readdir` filtert die
+  Inode-Tabelle nach Präfix. Das On-Disk-Format bleibt gleich. `create`, `mkdir` und
+  `rename` prüfen das Elternverzeichnis unter dem Meta-Lock, `rmdir` gibt ENOTEMPTY,
+  solange ein Name mit `<dir>/` beginnt. Ein Verzeichnis umbenennen gibt EXDEV; `mv`
+  kopiert dann und löscht das Original. Die 255 Byte gelten für den ganzen Pfad, und
+  jedes Verzeichnis belegt einen der 4096 Inodes. `fsck` meldet Namen, deren
+  Elternverzeichnis fehlt. Ein Daemon älterer Version zeigt `a/b` als kaputten Namen
+  in `/`, also alle Hosts gemeinsam aktualisieren.
 * **`chmod`, `chown`, `utimens`** sind zusätzlich implementiert (brauchen das Writer-Lock),
   weil `cp`, `touch` & Co. sie aufrufen.
 * **Unmount widerruft die Lease**, damit alle Locks sofort frei sind und nicht erst nach
@@ -300,8 +310,8 @@ PveCoordinator:
 * Die Dateigröße eines Writers steht bis `fsync`/`release`/Allokation nur im RAM; andere
   Hosts sehen in `ls -l` evtl. eine ältere Größe, nach einem Absturz bleibt die zuletzt
   gespeicherte stehen.
-* Maximal 4096 Dateien und 112 GiB pro Datei, kein Rename über eine bestehende Datei
-  (EEXIST), keine Unterverzeichnisse.
+* Maximal 4096 Dateien und Verzeichnisse und 112 GiB pro Datei, kein Rename über eine
+  bestehende Datei (EEXIST), Verzeichnisse umbenennen nur per Kopie (EXDEV).
 * **PVE: abgestürzter Daemon auf gesundem Node.** Die anderen räumen nur Einträge von
   Nodes ab, die offline sind. Stürzt nur der Daemon ab, bleiben seine Locks stehen, bis
   er auf diesem Node neu mountet. Bei etcd wären sie nach 10 s weg.
