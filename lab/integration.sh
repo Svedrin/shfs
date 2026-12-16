@@ -116,6 +116,27 @@ etcd_keys "$PREFIX" | grep -q "files/1/writer host-a" && \
 expect_err "busy" "lesendes open auf B nach dem Upgrade" cat "$B/vm02.raw"
 exec 3<&- 4<&-
 
+step "Verzeichnisse"
+check "mkdir -p auf A" mkdir -p "$A/images/100" "$A/template/iso"
+check "B sieht images/100" test -d "$B/images/100"
+check "qemu-img create in images/100" \
+    qemu-img create -q -f qcow2 "$A/images/100/vm-100-disk-0.qcow2" 1G
+check "ls auf B" bash -c "[ \"\$(ls '$B/images/100')\" = vm-100-disk-0.qcow2 ]"
+check "find zählt 5 Verzeichnisse" bash -c "[ \$(find '$B' -type d | wc -l) -eq 5 ]"
+expect_err "not empty" "rmdir images/100 auf B" rmdir "$B/images/100"
+check "mv Datei zwischen Verzeichnissen" \
+    mv "$A/images/100/vm-100-disk-0.qcow2" "$A/template/iso/x.qcow2"
+check "qemu-img check nach mv" qemu-img check -q "$B/template/iso/x.qcow2"
+# rename(2) on a directory gets EXDEV, and mv falls back to copy and delete.
+check "mv Verzeichnis (Kopie über EXDEV)" mv "$A/template" "$A/tmpl"
+check "Kopie auf B vollständig" qemu-img check -q "$B/tmpl/iso/x.qcow2"
+check "Original auf A weg" bash -c "! test -e '$A/template'"
+# B looked up template/ a moment ago, and the kernel keeps that entry for entry_timeout.
+sleep 1.1
+check "Original auf B weg" bash -c "! test -e '$B/template'"
+check "rm -r" rm -r "$B/tmpl" "$B/images"
+check "nur noch die 3 Dateien" bash -c "[ \$(ls '$A' | wc -l) -eq 3 ]"
+
 step "Milestone 5: kill -9 gibt die Locks nach etwa 10 s frei"
 open_fd 3 ">>" "$A/vm02.raw"
 kill -9 "${PID[host-a]}"

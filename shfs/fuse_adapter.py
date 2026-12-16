@@ -1,7 +1,7 @@
 """Glue between the mfusepy callbacks and FileSystem.
 
-It turns paths into file names and FsError exceptions into errno values. The namespace
-is flat: "/" is the only directory, and every other path names a file in it.
+It turns paths into file names and FsError exceptions into errno values. The core
+stores full paths without the leading "/" as names, so this module only strips that.
 """
 
 from __future__ import annotations
@@ -58,8 +58,8 @@ class ShfsOperations(fuse.Operations):
     @staticmethod
     def _name(path: str) -> str:
         name = path.lstrip("/")
-        if not name or "/" in name:
-            raise FsNotFound(path)  # There are no subdirectories.
+        if not name:
+            raise FsNotFound(path)  # The root directory has no inode.
         return name
 
     # --- Attributes ------------------------------------------------------------
@@ -73,7 +73,10 @@ class ShfsOperations(fuse.Operations):
         return {
             # SHFS numbers inodes from 0, but many tools treat inode number 0 as "no
             # file", and readdir skips such entries. Adding 1 keeps the numbers unique.
-            "st_ino": st.ino + 1, "st_mode": st.mode, "st_nlink": 1,
+            "st_ino": st.ino + 1, "st_mode": st.mode,
+            # find and some versions of du take a link count of 2 or more as the
+            # number of subdirectories plus 2. A directory with 1 would confuse them.
+            "st_nlink": 2 if stat.S_ISDIR(st.mode) else 1,
             "st_uid": st.uid, "st_gid": st.gid, "st_size": st.size,
             "st_mtime": st.mtime_ns, "st_ctime": st.ctime_ns, "st_atime": st.mtime_ns,
             "st_blocks": st.allocated // 512, "st_blksize": BLOCK_SIZE,
@@ -81,9 +84,7 @@ class ShfsOperations(fuse.Operations):
 
     @translate_errors
     def readdir(self, path: str, fh: int) -> list[str]:
-        if path != "/":
-            raise FsNotFound(path)
-        return [".", "..", *self.fs.listdir()]
+        return [".", "..", *self.fs.listdir(path.lstrip("/"))]
 
     @translate_errors
     def statfs(self, path: str) -> dict[str, int]:
@@ -172,13 +173,18 @@ class ShfsOperations(fuse.Operations):
         self.fs.rename(self._name(old), self._name(new))
         return 0
 
-    # --- Not supported in a flat namespace ------------------------------------
-
+    @translate_errors
     def mkdir(self, path: str, mode: int) -> int:
-        raise fuse.FuseOSError(errno.EPERM)
+        uid, gid, _pid = fuse.fuse_get_context()
+        self.fs.mkdir(self._name(path), mode, uid, gid)
+        return 0
 
+    @translate_errors
     def rmdir(self, path: str) -> int:
-        raise fuse.FuseOSError(errno.EPERM)
+        self.fs.rmdir(self._name(path))
+        return 0
+
+    # --- Not supported ---------------------------------------------------------
 
     def symlink(self, target: str, source: str) -> int:
         raise fuse.FuseOSError(errno.EPERM)
